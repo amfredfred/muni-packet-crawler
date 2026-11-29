@@ -76,9 +76,10 @@
       <option value="claude">Claude ({{ extract_model }})</option>
       <option value="rules">Pattern rules (no API cost)</option>
     </select>
+    <label class="muted" style="font-size:13px"><input type="checkbox" name="refresh" value="1"> re-read already extracted</label>
     <button type="submit">Start extraction</button>
   </form>
-  <p class="muted" style="font-size:12px; margin-top:6px">Claude costs about a third of a cent per document with Haiku; the log's last line gives the exact tokens and cost. The model and key come from <code>.env</code>.</p>
+  <p class="muted" style="font-size:12px; margin-top:6px">A document already extracted is reused at no cost unless the town has replaced it; tick "re-read" to read everything again. Claude costs about a third of a cent per new document with Haiku; the log's last lines give the exact tokens and cost. The model and key come from <code>.env</code>.</p>
   {% endif %}
   {% if engines.extract.log_tail %}
   <details style="margin-top:10px" {{ 'open' if engines.extract.running }}>

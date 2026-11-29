@@ -200,6 +200,25 @@ CREATE TABLE IF NOT EXISTS ceqa_filings (
 );
 CREATE INDEX IF NOT EXISTS idx_ceqa_filings_received ON ceqa_filings(received);
 
+-- What extract_details.py found in each document, per model ('rules' for
+-- the pattern rules), so a later run reuses it instead of reading the
+-- document again. doc_key is the CEQAnet record or the packet's address;
+-- fingerprint is what the server said about the file (ETag, date, size)
+-- and content_hash the file's bytes, either of which shows it unchanged.
+-- result_json holds the fields, Claude's items and token use.
+CREATE TABLE IF NOT EXISTS extractions (
+    id INTEGER PRIMARY KEY,
+    doc_key TEXT NOT NULL,
+    model TEXT NOT NULL,
+    fingerprint TEXT,
+    content_hash TEXT,
+    result_json TEXT NOT NULL,
+    input_tokens INTEGER DEFAULT 0,
+    output_tokens INTEGER DEFAULT 0,
+    extracted_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(doc_key, model)
+);
+
 -- Every attachment listed on a filing's CEQAnet page. kind is document
 -- (the environmental document itself), notice (intent/availability/hearing
 -- notices), appendix, or form (transmittal and summary forms); the filing's

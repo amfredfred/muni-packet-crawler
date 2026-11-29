@@ -418,6 +418,9 @@ def engine_start(name: str):
         source = source if source in ("all", "packets", "ceqa") else "all"
         engine = "rules" if request.form.get("engine") == "rules" else "claude"
         args += ["--from", start.isoformat(), "--to", end.isoformat(), "--source", source, "--engine", engine]
+        if request.form.get("refresh") == "1":
+            args.append("--refresh")
+            desc_parts.append("re-reading everything")
         desc_parts.append(start.isoformat() if start == end else f"{start.isoformat()} to {end.isoformat()}")
         desc_parts.append({"all": "packets + CEQA", "packets": "town packets", "ceqa": "CEQA"}[source])
         desc_parts.append("pattern rules" if engine == "rules" else os.environ.get("EXTRACT_MODEL") or "claude-haiku-5-5")

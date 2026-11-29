@@ -24,6 +24,10 @@ same fields by pattern, plus the text around each applicant or owner
 mention so a reader can check them. Either way, treat the fields as leads
 to confirm against the PDF, which is linked.
 
+Each document is read once: its result is stored in the extractions table
+and reused by later runs at no cost (see ExtractionStore), unless the town
+has replaced the file at the same address or --refresh is given.
+
 For a CEQA lead, the small notice goes first (it names the hearing and
 often the applicant), then the main document only if it's under
 MAX_PRIMARY_KB, so a 100 MB initial study isn't downloaded for this. Its
@@ -39,6 +43,7 @@ Output lands in data/extracts/ (not committed: it names applicants).
 
 import argparse
 import base64
+import hashlib
 import io
 import json
 import os
@@ -54,6 +59,7 @@ redirect_console_if_headless("extract_engine.log")
 import logging
 import warnings
 
+import requests
 from pypdf import PdfReader, PdfWriter
 
 import crawl_sites as cs
@@ -349,11 +355,9 @@ def ceqa_documents(conn, start: date, end: date) -> list[dict]:
     return docs
 
 
-def extract_document(doc: dict, claude: "ClaudeExtractor | None" = None) -> dict:
-    """Downloads a document's files once; the pattern rules always run on
-    them, and Claude too when it's on (the Markdown prefers its items)."""
-    fields: dict = {}
-    notes: list[str] = []
+def download_files(doc: dict) -> tuple[list[dict], list[dict]]:
+    """(files, sources): a document's notices and main file, each
+    downloaded once."""
     sources: list[dict] = []
     files: list[dict] = []
     for notice in doc.get("notices", []):
@@ -362,25 +366,145 @@ def extract_document(doc: dict, claude: "ClaudeExtractor | None" = None) -> dict
         content, text, note = read_url(notice["url"], MAX_NOTICE_KB)
         sources.append({"title": notice["title"], "url": notice["url"], "note": note})
         files.append({"title": notice["title"], "content": content, "text": text})
-        merge(fields, extract_fields(text))
     if doc.get("url"):
         title = doc.get("pdf_title") or doc["title"]
         content, text, note = read_url(doc["url"], MAX_PRIMARY_KB if doc["source"].startswith("CEQAnet") else None)
         sources.append({"title": title, "url": doc["url"], "note": note})
         files.append({"title": title, "content": content, "text": text})
-        merge(fields, extract_fields(text))
+    return files, sources
+
+
+def analyze(doc: dict, files: list[dict], sources: list[dict], claude: "ClaudeExtractor | None") -> dict:
+    """The pattern rules always run on the files, and Claude too when it's
+    on (the Markdown prefers its items). Returns only what was found, not
+    the document's own details, so it can be stored and reused."""
+    fields: dict = {}
+    for f in files:
+        merge(fields, extract_fields(f["text"] or ""))
     if doc["source"].startswith("CEQAnet") and doc["known"].get("description"):
         merge(fields, extract_fields(doc["known"]["description"]))
-    for s in sources:
-        if s["note"]:
-            notes.append(f"{s['title']}: {s['note']}")
-    result = {**doc, "fields": fields, "read": sources, "notes": notes}
+    notes = [f"{s['title']}: {s['note']}" for s in sources if s["note"]]
+    found = {"fields": fields, "read": sources, "notes": notes}
     if claude is not None:
         ai, usage, note = claude.extract(doc, files)
-        result["ai"], result["ai_usage"], result["ai_model"] = ai, usage, claude.model
+        found.update(ai=ai, ai_usage=usage, ai_model=claude.model)
         if note:
             notes.append(f"{claude.name}: {note}")
-    return result
+    return found
+
+
+def extract_document(doc: dict, claude: "ClaudeExtractor | None" = None) -> dict:
+    """Downloads and reads one document, with no stored result involved."""
+    files, sources = download_files(doc)
+    return {**doc, **analyze(doc, files, sources, claude)}
+
+
+# --- remembering what's been read -------------------------------------------------
+
+def doc_key(doc: dict) -> str:
+    """A CEQAnet filing is its record; anything else is its address."""
+    return doc.get("portal_url") or doc.get("url") or doc["title"]
+
+
+def content_hash(files: list[dict]) -> str:
+    h = hashlib.sha256()
+    for f in files:
+        h.update((f["title"] or "").encode())
+        h.update(f["content"] or b"")
+    return h.hexdigest()
+
+
+def remote_fingerprint(url: str) -> str | None:
+    """What the server says about a file without sending it (ETag, last
+    change, size), or None if it says nothing useful. Read the way the
+    crawler reads that site."""
+    cs.wait_for_civicplus_slot(url)
+    for headers in cs.client_order(url):
+        try:
+            resp = requests.head(url, headers=headers, timeout=cs.REQUEST_TIMEOUT, allow_redirects=True)
+        except requests.RequestException:
+            continue
+        if resp.status_code in cs.BLOCKED_STATUSES:
+            continue
+        if resp.status_code != 200:
+            return None
+        parts = [resp.headers.get(h, "") for h in ("ETag", "Last-Modified", "Content-Length")]
+        return "|".join(parts) if any(parts) else None
+    return None
+
+
+class ExtractionStore:
+    """Results by document and model, so a document is read once. A CEQAnet
+    attachment never changes at its address, so its stored result is
+    always reused. A town's packet can be replaced at the same address (an
+    amended agenda): the server's fingerprint is checked first, and if it
+    differs or says nothing, the file is downloaded and its bytes compared
+    before anything is sent to Claude again."""
+
+    def __init__(self, conn, model: str, refresh: bool = False) -> None:
+        self.conn = conn
+        self.model = model
+        self.refresh = refresh
+        self.counts = {"reused": 0, "unchanged": 0, "read": 0, "changed": 0}
+
+    def get(self, doc: dict, claude: "ClaudeExtractor | None") -> tuple[dict, str]:
+        """(the document with what's in it, a short note for the log)."""
+        key = doc_key(doc)
+        row = None if self.refresh else self.conn.execute(
+            "SELECT fingerprint, content_hash, result_json, extracted_at FROM extractions WHERE doc_key = ? AND model = ?",
+            (key, self.model),
+        ).fetchone()
+        fingerprint = None
+        if row:
+            stored_fp, stored_hash, result_json, extracted_at = row
+            if doc["source"].startswith("CEQAnet"):
+                self.counts["reused"] += 1
+                return self._reused(doc, result_json, extracted_at), f"already extracted {extracted_at[:16]}, reused"
+            fingerprint = remote_fingerprint(doc["url"]) if doc.get("url") else None
+            if fingerprint and fingerprint == stored_fp:
+                self.counts["reused"] += 1
+                return self._reused(doc, result_json, extracted_at), f"already extracted {extracted_at[:16]}, unchanged"
+        elif doc.get("url") and not doc["source"].startswith("CEQAnet"):
+            fingerprint = remote_fingerprint(doc["url"])
+
+        files, sources = download_files(doc)
+        digest = content_hash(files)
+        if row and digest == row[1]:
+            # Same bytes after all (the server's fingerprint just varies):
+            # keep the stored result and remember the new fingerprint.
+            self.conn.execute("UPDATE extractions SET fingerprint = ? WHERE doc_key = ? AND model = ?",
+                              (fingerprint, key, self.model))
+            self.conn.commit()
+            self.counts["unchanged"] += 1
+            return self._reused(doc, row[2], row[3]), f"already extracted {row[3][:16]}, same file"
+
+        found = analyze(doc, files, sources, claude)
+        self.counts["changed" if row else "read"] += 1
+        # A failed Claude read (no key, API down, declined) isn't stored,
+        # so the next run tries again.
+        if claude is None or found.get("ai") is not None:
+            usage = found.get("ai_usage") or {}
+            self.conn.execute(
+                """
+                INSERT INTO extractions (doc_key, model, fingerprint, content_hash, result_json, input_tokens, output_tokens)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(doc_key, model) DO UPDATE SET fingerprint=excluded.fingerprint, content_hash=excluded.content_hash,
+                    result_json=excluded.result_json, input_tokens=excluded.input_tokens,
+                    output_tokens=excluded.output_tokens, extracted_at=CURRENT_TIMESTAMP
+                """,
+                (key, self.model, fingerprint, digest, json.dumps(found, default=str),
+                 usage.get("input_tokens", 0), usage.get("output_tokens", 0)),
+            )
+            self.conn.commit()
+        return {**doc, **found}, ("changed since last time, read again" if row else "")
+
+    @staticmethod
+    def _reused(doc: dict, result_json: str, extracted_at: str) -> dict:
+        found = json.loads(result_json)
+        found["notes"] = list(found.get("notes") or []) + [f"Extracted earlier ({extracted_at[:16]} UTC); unchanged since."]
+        # Tokens were paid for then, not now.
+        found["ai_usage_then"] = found.pop("ai_usage", None)
+        return {**doc, **found, "reused": True}
 
 
 # --- Claude ----------------------------------------------------------------------
@@ -725,6 +849,8 @@ def main() -> None:
                         help="claude (or haiku): the EXTRACT_MODEL from .env, Claude Haiku 5.5 by default, reads each "
                              "document (needs ANTHROPIC_API_KEY; falls back to rules without it); rules: pattern "
                              "matching only, no API calls")
+    parser.add_argument("--refresh", action="store_true",
+                        help="Read every document again, even ones already extracted and unchanged")
     args = parser.parse_args()
 
     if args.url:
@@ -751,24 +877,35 @@ def main() -> None:
 
     claude = make_extractor(args.engine)
     print(f"{len(docs)} document(s) to read"
-          + (f" with {claude.name} (effort {claude.effort})" if claude else " with the pattern rules"), flush=True)
+          + (f" with {claude.name} (effort {claude.effort})" if claude else " with the pattern rules")
+          + (", re-reading everything" if args.refresh else ""), flush=True)
+    conn = get_connection()
+    store = ExtractionStore(conn, claude.model if claude else "rules", refresh=args.refresh)
     results = []
-    for n, doc in enumerate(docs, 1):
-        result = extract_document(doc, claude)
-        f = result["fields"]
-        if result.get("ai") is not None:
-            items = result["ai"].get("items") or []
-            found = (f"{len(items)} item(s), {sum(len(i.get('applicants') or []) for i in items)} applicant(s)"
-                     f" [{result['ai_usage']['input_tokens']:,} in / {result['ai_usage']['output_tokens']:,} out tokens]")
-        else:
-            found = (f"{len(f.get('applicants', []))} applicant(s), {len(f.get('addresses', []))} address(es), "
-                     f"{len(f.get('case_numbers', []))} case number(s)")
-        print(f"  [{n}/{len(docs)}] {doc['place']}: {doc['title'][:60]} -> {found}"
-              + (f"; {'; '.join(result['notes'])}" if result["notes"] else ""), flush=True)
-        results.append(result)
+    try:
+        for n, doc in enumerate(docs, 1):
+            result, how = store.get(doc, claude)
+            f = result["fields"]
+            if result.get("ai") is not None:
+                items = result["ai"].get("items") or []
+                usage = result.get("ai_usage")
+                found = (f"{len(items)} item(s), {sum(len(i.get('applicants') or []) for i in items)} applicant(s)"
+                         + (f" [{usage['input_tokens']:,} in / {usage['output_tokens']:,} out tokens]" if usage else ""))
+            else:
+                found = (f"{len(f.get('applicants', []))} applicant(s), {len(f.get('addresses', []))} address(es), "
+                         f"{len(f.get('case_numbers', []))} case number(s)")
+            notes = [x for x in result["notes"] if not x.startswith("Extracted earlier")]
+            print(f"  [{n}/{len(docs)}] {doc['place']}: {doc['title'][:60]} -> {found}"
+                  + (f" ({how})" if how else "") + (f"; {'; '.join(notes)}" if notes else ""), flush=True)
+            results.append(result)
+    finally:
+        conn.close()
+    c = store.counts
+    print(f"{len(docs)} document(s): {c['reused'] + c['unchanged']} already extracted and reused, "
+          f"{c['read']} read for the first time, {c['changed']} re-read because they changed", flush=True)
     if claude:
         cost = claude.cost()
-        print(f"{claude.name}: {claude.input_tokens:,} input + {claude.output_tokens:,} output tokens"
+        print(f"{claude.name} this run: {claude.input_tokens:,} input + {claude.output_tokens:,} output tokens"
               + (f", about ${cost:.4f}" if cost is not None else " (no price on file for this model)"), flush=True)
 
     out_md = args.out or EXTRACTS_DIR / f"{label}.md"

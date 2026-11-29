@@ -99,7 +99,12 @@ municipal sites.
    own applicants, site, parcels, case numbers and request; a scanned PDF
    is sent as the PDF, so its pages get read too. Each run prints its
    token use and cost (about $0.003–0.005 a document). Without a key, or
-   with `--engine rules`, the pattern rules run instead. Either way,
+   with `--engine rules`, the pattern rules run instead. Each document's
+   result is stored (`extractions`), so a later run that covers it again
+   reuses it for free: a CEQAnet attachment never changes, and a town's
+   packet is re-read only if the server reports a different file or its
+   bytes differ (an amended agenda). `--refresh`, or "re-read already
+   extracted" on the dashboard, reads everything again. Either way,
    confirm against the linked PDF; the extracts name applicants, so
    `data/extracts/` isn't committed.
 6. **`src/export_seed_db.py`** — exports the static, safe-to-ship tables
