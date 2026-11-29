@@ -1,13 +1,42 @@
 """SQLite schema and connection helper for the municipality/meeting/packet pipeline."""
 
+import os
 import shutil
 import sqlite3
 import sys
 import threading
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent.parent / "data" / "muni.db"
+BASE_DIR = Path(__file__).resolve().parent.parent
+DB_PATH = BASE_DIR / "data" / "muni.db"
 DATA_DIR = DB_PATH.parent
+ENV_PATH = BASE_DIR / ".env"
+
+
+def load_env_file(path: Path = ENV_PATH) -> None:
+    """Reads KEY=VALUE lines from the project's .env (never committed: it
+    holds ANTHROPIC_API_KEY) into the environment. A variable already set
+    outside wins, and an empty value is skipped, so a blank template line
+    doesn't hide a key set elsewhere. Every script imports this module
+    first, so they all see it, and so do the engines the dashboard starts."""
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip().removeprefix("export ").strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key and value and not os.environ.get(key):
+            os.environ[key] = value
+
+
+load_env_file()
 
 # A fresh deployment (e.g. a VPS clone) has no muni.db yet — only the
 # committed snapshot of the static tables (see export_seed_db.py). muni.db
@@ -107,6 +136,87 @@ CREATE TABLE IF NOT EXISTS opened_links (
     opened_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
+-- One row per municipality from the last town audit (audit_towns.py): is
+-- the site alive, and does the crawler find any meeting documents of a
+-- tracked board on it. final_url is where the official URL ended up after
+-- redirects and http/https/www variants, which may be a new domain.
+CREATE TABLE IF NOT EXISTS town_audit (
+    municipality_id INTEGER PRIMARY KEY REFERENCES municipalities(id) ON DELETE CASCADE,
+    verdict TEXT NOT NULL,
+    detail TEXT,
+    final_url TEXT,
+    upcoming_docs INTEGER DEFAULT 0,
+    recent_docs INTEGER DEFAULT 0,
+    old_docs INTEGER DEFAULT 0,
+    undated_docs INTEGER DEFAULT 0,
+    sample_doc_url TEXT,
+    sample_doc_title TEXT,
+    checked_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+-- California environmental filings from CEQAnet (ingest_ceqanet.py), one
+-- row per document. Every California agency files its CEQA documents with
+-- this one state register, so it covers every city and county at once.
+-- is_lead marks an upcoming item: a city's or county's filing that falls
+-- under one of the project's keywords (keywords: Planning Commission,
+-- Zoning Board, Liquor License, ...), whoever the applicant is, and whose
+-- decision is still ahead — not an exemption or approval, and no decision
+-- filed for its project since. hearing_date is the hearing named in its
+-- description or notice, when one is; lead_reason says why a filing is or
+-- isn't a lead. The rest are kept too, so the rule can change without
+-- fetching again. raw_json is the full CSV row.
+CREATE TABLE IF NOT EXISTS ceqa_filings (
+    id INTEGER PRIMARY KEY,
+    portal_url TEXT NOT NULL UNIQUE,
+    sch_number TEXT NOT NULL,
+    doc_type TEXT NOT NULL,
+    title TEXT,
+    description TEXT,
+    lead_agency TEXT,
+    received TEXT,
+    review_ends TEXT,
+    hearing_date TEXT,
+    hearing_source TEXT,
+    hearing_checked INTEGER,
+    cities TEXT,
+    counties TEXT,
+    parcels TEXT,
+    actions TEXT,
+    keywords TEXT,
+    is_lead INTEGER NOT NULL DEFAULT 0,
+    municipality_id INTEGER REFERENCES municipalities(id) ON DELETE SET NULL,
+    applicant_name TEXT,
+    applicant_org TEXT,
+    applicant_email TEXT,
+    applicant_phone TEXT,
+    has_private_applicant INTEGER,
+    lead_reason TEXT,
+    primary_pdf_url TEXT,
+    primary_pdf_title TEXT,
+    primary_pdf_verified INTEGER,
+    details_fetched_at TEXT,
+    raw_json TEXT NOT NULL,
+    ingested_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_ceqa_filings_received ON ceqa_filings(received);
+
+-- Every attachment listed on a filing's CEQAnet page. kind is document
+-- (the environmental document itself), notice (intent/availability/hearing
+-- notices), appendix, or form (transmittal and summary forms); the filing's
+-- primary_pdf is the best of these, never a form.
+CREATE TABLE IF NOT EXISTS ceqa_attachments (
+    id INTEGER PRIMARY KEY,
+    filing_id INTEGER NOT NULL REFERENCES ceqa_filings(id) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    title TEXT,
+    group_label TEXT,
+    file_type TEXT,
+    size_kb INTEGER,
+    kind TEXT,
+    is_primary INTEGER DEFAULT 0,
+    UNIQUE(filing_id, url)
+);
+
 """
 
 # Added after the initial schema — kept as migrations rather than folded into
@@ -121,7 +231,7 @@ MIGRATIONS = [
     # that referenced it. municipality_id + a real dedup index fixes that.
     ("packets", "municipality_id", "ALTER TABLE packets ADD COLUMN municipality_id INTEGER"),
     ("packets", "board_type", "ALTER TABLE packets ADD COLUMN board_type TEXT"),
-    # PDF content review (see pdf_review.py / review_packets.py): NULL
+    # PDF content review (set by crawl_sites.keep_applicant_packets): NULL
     # review_method means not yet reviewed. priority=1 is the actionable
     # signal — a packet whose PDF names a specific applicant/owner (e.g. a
     # liquor-license application), surfaced for follow-up ahead of routine
@@ -129,6 +239,15 @@ MIGRATIONS = [
     ("packets", "review_method", "ALTER TABLE packets ADD COLUMN review_method TEXT"),
     ("packets", "applicant_snippet", "ALTER TABLE packets ADD COLUMN applicant_snippet TEXT"),
     ("packets", "priority", "ALTER TABLE packets ADD COLUMN priority INTEGER DEFAULT 0"),
+    # The text around the applicant or owner mention that got a packet kept
+    # (crawl_sites.keep_applicant_packets) — why it qualified, for checking.
+    ("packets", "applicant_mention", "ALTER TABLE packets ADD COLUMN applicant_mention TEXT"),
+    ("ceqa_filings", "has_private_applicant", "ALTER TABLE ceqa_filings ADD COLUMN has_private_applicant INTEGER"),
+    ("ceqa_filings", "lead_reason", "ALTER TABLE ceqa_filings ADD COLUMN lead_reason TEXT"),
+    ("ceqa_filings", "keywords", "ALTER TABLE ceqa_filings ADD COLUMN keywords TEXT"),
+    ("ceqa_filings", "hearing_date", "ALTER TABLE ceqa_filings ADD COLUMN hearing_date TEXT"),
+    ("ceqa_filings", "hearing_source", "ALTER TABLE ceqa_filings ADD COLUMN hearing_source TEXT"),
+    ("ceqa_filings", "hearing_checked", "ALTER TABLE ceqa_filings ADD COLUMN hearing_checked INTEGER"),
 ]
 
 

@@ -13,15 +13,18 @@ dependencies = [
     "qrcode>=7.4",
     "reportlab>=4.0",
     "Pillow>=10.0",
+    "anthropic>=2.14",
 ]
 
 [project.scripts]
 muni-build-index = "build_index:main"
 muni-crawl = "crawl_sites:main"
-muni-review-packets = "review_packets:main"
 muni-list-upcoming = "list_upcoming:main"
 muni-webapp = "webapp:main"
 muni-export-seed = "export_seed_db:main"
+muni-audit-towns = "audit_towns:main"
+muni-ingest-ceqanet = "ingest_ceqanet:main"
+muni-extract = "extract_details:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -33,10 +36,12 @@ py-modules = [
     "list_upcoming",
     "webapp",
     "pdf_review",
-    "review_packets",
     "auth",
     "invoices",
     "export_seed_db",
+    "audit_towns",
+    "ingest_ceqanet",
+    "extract_details",
 ]
 
 [tool.setuptools.packages.find]

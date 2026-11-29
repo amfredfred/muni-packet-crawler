@@ -25,7 +25,7 @@ Extraction order matters and is deliberately narrow-to-wide:
 """
 
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from urllib.parse import unquote
 
 from bs4.element import Tag
@@ -81,18 +81,40 @@ MAX_ANCESTOR_HOPS = 4
 
 # Defense-in-depth against any remaining false-positive match (regex bugs,
 # or a genuine typo on the source site — Goodrich, MI's own page literally
-# says "November 27, 3023"): a municipal board meeting more than ~2 years
-# out, or dated before this project existed, is far more likely a bad
-# parse than a real fact. Treated as unparseable (None) rather than kept.
+# says "November 27, 3023"): a meeting dated before this project existed,
+# or further ahead than any town posts an agenda, is far more likely a bad
+# parse or a typo than a real fact. Treated as unparseable (None) rather
+# than kept, so the next date source gets a chance. Agendas and hearing
+# notices go up days or weeks ahead; what turned up further out was all
+# wrong — minutes "dated" 2027 (West Branch, IA: P&Zmin_12_11_27.pdf), a
+# "September 28, 2028" link whose own URL says 2026 (Gering, NE).
 MIN_PLAUSIBLE_YEAR = 2015
+MAX_DAYS_AHEAD = 90
 
 
 def _plausible(d: date | None) -> date | None:
     if d is None:
         return None
-    if MIN_PLAUSIBLE_YEAR <= d.year <= date.today().year + 2:
+    if d.year >= MIN_PLAUSIBLE_YEAR and d <= date.today() + timedelta(days=MAX_DAYS_AHEAD):
         return d
     return None
+
+
+# A WordPress ".../uploads/2022/09/..." or Drupal ".../files/2026-11/..."
+# folder says when the file was uploaded. A meeting months away from that is
+# a date picked up from the wrong place: Underwood, IA's 2021 and 2022
+# agendas were all "dated" Dec 8, 2026 from a line of text beside them.
+UPLOAD_FOLDER_RE = re.compile(r"/(20\d{2})[/-](0[1-9]|1[0-2])/")
+UPLOAD_DAYS_BEFORE = 62  # a file uploaded up to ~2 months after its meeting
+UPLOAD_DAYS_AFTER = 150  # or posted up to ~5 months ahead of it
+
+
+def _matches_upload_folder(d: date, href: str) -> bool:
+    m = UPLOAD_FOLDER_RE.search(href)
+    if not m:
+        return True
+    uploaded = date(int(m.group(1)), int(m.group(2)), 1)
+    return uploaded - timedelta(days=UPLOAD_DAYS_BEFORE) <= d <= uploaded + timedelta(days=UPLOAD_DAYS_AFTER)
 
 
 def _try_parse_iso(text: str) -> date | None:
@@ -182,6 +204,13 @@ def find_nearby_row(anchor: Tag) -> Tag | None:
 
 
 def extract_meeting_date(anchor: Tag) -> date | None:
+    parsed = _extract_meeting_date(anchor)
+    if parsed and not _matches_upload_folder(parsed, unquote(anchor.get("href", ""))):
+        return None
+    return parsed
+
+
+def _extract_meeting_date(anchor: Tag) -> date | None:
     own_text = anchor.get_text(" ", strip=True)
     parsed = _try_parse_any(own_text)
     if parsed:

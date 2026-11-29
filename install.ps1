@@ -1,8 +1,8 @@
 # install.ps1
 #
 # One script for everything that needs registering as a Windows Task
-# Scheduler task in this project: the webapp (control panel), the site
-# crawler, and the packet reviewer (applicant-detail pass).
+# Scheduler task in this project: the webapp (control panel) and the site
+# crawler (which also reads each upcoming packet for an applicant).
 #
 # WHY TASK SCHEDULER INSTEAD OF A WINDOWS SERVICE:
 #   Modeled on trade-relay/execution-engine/install.ps1's approach for the
@@ -12,9 +12,8 @@
 #   code required. Each component actually runs via pythonw.exe (the
 #   windowless interpreter) rather than the console-mode muni-*.exe
 #   wrappers pip generates, so nothing pops up a terminal window at logon
-#   or at the nightly batch times — check data/webapp.log,
-#   data/crawl_engine.log, and data/review_engine.log for output instead
-#   of watching a console live.
+#   or at the nightly batch times — check data/webapp.log and
+#   data/crawl_engine.log for output instead of watching a console live.
 #
 # COMPONENTS:
 #   webapp - persistent. Logon trigger (or AtStartup as SYSTEM under
@@ -33,12 +32,9 @@
 #             loops crawl passes on its own until stopped (see that
 #             script), with Task Scheduler as the outer safety net that
 #             restarts it if the process itself ever dies.
-#   review  - recurring batch job, same shape as crawl's default mode:
-#             reviews whatever packets don't have a review_method yet (see
-#             review_packets.py). Not affected by -Boot.
 #
 # Usage:
-#   Everything (webapp + crawl + review):
+#   Everything (webapp + crawl):
 #     powershell -ExecutionPolicy Bypass -File install.ps1
 #     powershell -ExecutionPolicy Bypass -File install.ps1 uninstall
 #     powershell -ExecutionPolicy Bypass -File install.ps1 update
@@ -69,12 +65,12 @@ param(
     [ValidateSet("install", "uninstall", "update")]
     [string]$Action = "install",
 
-    [ValidateSet("webapp", "crawl", "review", "all")]
+    [ValidateSet("webapp", "crawl", "all")]
     [string]$Component = "all",
 
     [string]$VenvName = "venv",
 
-    # Also start crawl/review's task immediately after registering it,
+    # Also start crawl's task immediately after registering it,
     # rather than waiting for the next scheduled trigger time.
     [switch]$Now,
 
@@ -116,7 +112,7 @@ function Invoke-ForComponent([string]$component, [string]$action, [bool]$boot) {
     switch ($component) {
         "webapp" {
             $taskName      = "Muni Webapp"
-            $description   = "Muni Packet Crawler control panel - dashboard, engine controls, packet review"
+            $description   = "Muni Packet Crawler control panel - dashboard, engine controls, PDF extraction"
             $installMarker = Join-Path $VenvScripts "muni-webapp.exe"
             $exe           = $pythonw
             $scriptArgs    = "`"$(Join-Path $ProjectDir 'src\webapp.py')`""
@@ -140,14 +136,6 @@ function Invoke-ForComponent([string]$component, [string]$action, [bool]$boot) {
                 $scriptArgs  = "`"$(Join-Path $ProjectDir 'src\crawl_sites.py')`""
                 $persistent  = $false
             }
-        }
-        "review" {
-            $taskName      = "Muni Review"
-            $description   = "Muni Packet Crawler - applicant-detail pass over saved packets (recurring daily batch)"
-            $installMarker = Join-Path $VenvScripts "muni-review-packets.exe"
-            $exe           = $pythonw
-            $scriptArgs    = "`"$(Join-Path $ProjectDir 'src\review_packets.py')`""
-            $persistent    = $false
         }
     }
 
@@ -177,7 +165,7 @@ function Invoke-ForComponent([string]$component, [string]$action, [bool]$boot) {
         # answers a given request becomes unpredictable. Matching on the
         # known entry-point script names catches both launch styles.
         $escapedDir = [regex]::Escape($ProjectDir)
-        $scriptNames = "webapp\.py|crawl_sites\.py|review_packets\.py"
+        $scriptNames = "webapp\.py|crawl_sites\.py"
         Get-CimInstance Win32_Process | Where-Object {
             $_.ProcessId -ne $PID -and
             $_.CommandLine -and
@@ -243,9 +231,9 @@ function Invoke-ForComponent([string]$component, [string]$action, [bool]$boot) {
         } else {
             # Daily recurring batch job - runs to completion, no restart
             # policy needed since a mid-run failure just gets picked up
-            # again at the next scheduled run (crawl/review both resume
-            # from "not yet processed" state, never redo finished work
-            # unless --recheck/--rereview is passed manually).
+            # again at the next scheduled run (the crawl resumes from
+            # "not yet processed" state, never redoing finished work
+            # unless --recheck is passed manually).
             $trigger = New-ScheduledTaskTrigger -Daily -At 2:00AM
             $settings = New-ScheduledTaskSettingsSet `
                 -MultipleInstances  IgnoreNew `
@@ -306,7 +294,7 @@ function Invoke-ForComponent([string]$component, [string]$action, [bool]$boot) {
 }
 
 # ── Entry point ──────────────────────────────────────────────────────────
-$components = if ($Component -eq "all") { @("webapp", "crawl", "review") } else { @($Component) }
+$components = if ($Component -eq "all") { @("webapp", "crawl") } else { @($Component) }
 foreach ($c in $components) {
     Write-Host ""
     Write-Host "=== $Action $c ===" -ForegroundColor Cyan

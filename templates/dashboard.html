@@ -45,40 +45,64 @@
 </div>
 
 <div class="card">
-  <h2 style="margin-top:0">{{ engines.review.label }}</h2>
-  <p class="muted" style="font-size:13px; margin-top:-6px">Downloads each packet's PDF, extracts its text, and flags ones naming a specific applicant/owner as priority. Scanned image PDFs have no text to read and are skipped.</p>
-  <p>
+  <h2 style="margin-top:0">{{ engines.extract.label }}</h2>
+  <p class="muted" style="font-size:13px; margin-top:-6px">Reads the PDFs of town packets meeting on these dates and of upcoming CEQA leads with a hearing (or comment close) on them, and writes each one's applicants, site, parcels, case numbers and request to a Markdown file and a JSON file.</p>
+  <p style="font-size:13px">
     Status:
-    {% if engines.review.running %}
-      <span class="badge ok">running</span> (PID {{ engines.review.pid }}{% if engines.review.desc %}, {{ engines.review.desc }}{% endif %})
+    {% if engines.extract.running %}
+      <span class="badge ok">running</span> (PID {{ engines.extract.pid }}{% if engines.extract.desc %}, {{ engines.extract.desc }}{% endif %})
     {% else %}
       <span class="badge muted">stopped</span>
     {% endif %}
+    · Model: <code>{{ extract_model }}</code>, effort {{ extract_effort }}
+    · API key: {% if extract_has_key %}<span class="badge ok">set</span>{% else %}<span class="badge warn">not set: pattern rules will run</span>{% endif %}
   </p>
 
-  {% if engines.review.running %}
-  <form method="post" action="{{ url_for('engine_stop', name='review') }}" class="filters">
-    <span class="muted" style="font-size:13px">Running with: {{ engines.review.desc or 'default options' }}</span>
-    <button type="submit" class="danger">Stop review</button>
+  {% if engines.extract.running %}
+  <form method="post" action="{{ url_for('engine_stop', name='extract') }}" class="filters">
+    <span class="muted" style="font-size:13px">Running with: {{ engines.extract.desc }}</span>
+    <button type="submit" class="danger">Stop extraction</button>
   </form>
   {% else %}
-  <form method="post" action="{{ url_for('engine_start', name='review') }}" class="filters">
-    <select name="board_type">
-      <option value="">All keywords</option>
-      {% for k in all_board_types %}<option value="{{ k }}">{{ k }}</option>{% endfor %}
+  <form method="post" action="{{ url_for('engine_start', name='extract') }}" class="filters">
+    <label class="muted" style="font-size:13px">From <input type="date" name="date_from" value="{{ extract_default_from }}" required></label>
+    <label class="muted" style="font-size:13px">To <input type="date" name="date_to" value="{{ extract_default_to }}"></label>
+    <select name="source">
+      <option value="all">Town packets + CEQA</option>
+      <option value="packets">Town packets only</option>
+      <option value="ceqa">CEQA only</option>
     </select>
-    <input type="number" name="limit" placeholder="limit (optional)" style="width:140px">
-    <label class="muted" style="font-size:13px"><input type="checkbox" name="upcoming_only" value="1"> upcoming only</label>
-    <label class="muted" style="font-size:13px"><input type="checkbox" name="rereview" value="1"> re-review already-reviewed</label>
-    <button type="submit">Start review</button>
+    <select name="engine">
+      <option value="claude">Claude ({{ extract_model }})</option>
+      <option value="rules">Pattern rules (no API cost)</option>
+    </select>
+    <button type="submit">Start extraction</button>
   </form>
-  <p class="muted" style="font-size:12px; margin-top:6px">{{ unreviewed_pdf_packets }} packet(s) not yet reviewed. Leave "re-review" unchecked to only process those.</p>
+  <p class="muted" style="font-size:12px; margin-top:6px">Claude costs about a third of a cent per document with Haiku; the log's last line gives the exact tokens and cost. The model and key come from <code>.env</code>.</p>
   {% endif %}
-  {% if engines.review.log_tail %}
-  <details style="margin-top:10px" {{ 'open' if engines.review.running }}>
+  {% if engines.extract.log_tail %}
+  <details style="margin-top:10px" {{ 'open' if engines.extract.running }}>
     <summary class="muted">log tail</summary>
-    <pre style="max-height:260px; overflow:auto; background:#0f1216; padding:10px; border-radius:6px; font-size:12px">{{ engines.review.log_tail }}</pre>
+    <pre style="max-height:260px; overflow:auto; background:#0f1216; padding:10px; border-radius:6px; font-size:12px">{{ engines.extract.log_tail }}</pre>
   </details>
+  {% endif %}
+
+  {% if extract_files %}
+  <h3 style="font-size:13px; margin:14px 0 6px">Results</h3>
+  <table>
+    <tr><th>File</th><th>Written</th><th>Size</th><th></th></tr>
+    {% for f in extract_files %}
+    <tr>
+      <td><a href="{{ url_for('extract_file', filename=f.name) }}">{{ f.name }}</a></td>
+      <td class="muted">{{ f.modified }}</td>
+      <td class="muted">{{ f.kb }} KB</td>
+      <td>
+        <a href="{{ url_for('extract_file', filename=f.name, download=1) }}">.md</a>
+        {% if f.json %} · <a href="{{ url_for('extract_file', filename=f.json, download=1) }}">.json</a>{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
   {% endif %}
 </div>
 

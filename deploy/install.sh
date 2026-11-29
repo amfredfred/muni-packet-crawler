@@ -2,7 +2,7 @@
 #
 # Linux/systemd equivalent of install.ps1 — sets up the webapp as a
 # persistent systemd service (restarts on crash, survives reboots) and
-# crawl/review as daily systemd timers, mirroring the Windows Task
+# the crawl as a daily systemd timer, mirroring the Windows Task
 # Scheduler setup this project also supports.
 #
 # NOT YET RUN AGAINST A REAL SERVER as of writing this — prepared ahead of
@@ -11,9 +11,9 @@
 # other distros (dnf/yum for RHEL-family, pacman for Arch, etc.) if needed.
 #
 # Usage (run from the project root, e.g. after `git clone` into place):
-#   sudo bash deploy/install.sh install [webapp|crawl|review|all]
-#   sudo bash deploy/install.sh uninstall [webapp|crawl|review|all]
-#   sudo bash deploy/install.sh update [webapp|crawl|review|all]
+#   sudo bash deploy/install.sh install [webapp|crawl|all]
+#   sudo bash deploy/install.sh uninstall [webapp|crawl|all]
+#   sudo bash deploy/install.sh update [webapp|crawl|all]
 #
 # "update" re-copies the unit files (picks up any edits to them) and
 # restarts the webapp service / re-enables the timers — run it after a
@@ -34,9 +34,9 @@ fi
 
 components_for() {
     case "$1" in
-        all) echo "webapp crawl review" ;;
-        webapp|crawl|review) echo "$1" ;;
-        *) echo "Unknown component: $1 (expected webapp, crawl, review, or all)" >&2; exit 1 ;;
+        all) echo "webapp crawl" ;;
+        webapp|crawl) echo "$1" ;;
+        *) echo "Unknown component: $1 (expected webapp, crawl, or all)" >&2; exit 1 ;;
     esac
 }
 
@@ -124,7 +124,7 @@ case "$ACTION" in
         do_uninstall
         ;;
     *)
-        echo "Usage: $0 {install|uninstall|update} [webapp|crawl|review|all]" >&2
+        echo "Usage: $0 {install|uninstall|update} [webapp|crawl|all]" >&2
         exit 1
         ;;
 esac
