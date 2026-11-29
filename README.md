@@ -17,11 +17,35 @@ municipal sites.
    plus 16 state-specific scrapers for state municipal-league directories that
    have much better coverage than Wikidata for small towns. See "State
    coverage" below for the current total and per-state notes.
-2. **`src/crawl_sites.py`** — visits each municipality's official site, ranks
-   candidate meetings/agendas pages (a link naming the exact board type
-   scores highest, then a known civic-platform host, then generic
-   agenda/meeting keywords), and extracts packet/agenda links into `meetings`
-   and `packets`. Three fallback mechanisms beyond a single-page scan:
+2. **`src/crawl_sites.py`** — each pass first runs the CEQAnet ingest (step
+   4 below; skipped with `--no-ceqa` or when `--state` is another state),
+   then visits each municipality's official site, ranks
+   candidate meetings/agendas pages (a link naming a tracked board scores
+   highest, then a shared agendas page, then a known civic-platform host,
+   then generic agenda/meeting keywords), and extracts packet/agenda links
+   into `meetings` and `packets`. The keywords are Planning Board, Board of
+   Adjustment, Zoning Board, Planning Commission, Liquor License and
+   License (`BOARD_KEYWORDS`; see `matches_board_filter`). A liquor license
+   counts on its own, whichever body hears it.
+   A packet counts only when it is meeting material (not minutes, a
+   cancellation, a blank form or a policy) and its own title, the heading
+   above it, or the page itself names one of those boards. The link that
+   led to a page doesn't vouch for everything on it: shared listing pages
+   and calendar events hold every body's agendas.
+   Only packets with a confirmed upcoming date are saved, and a date more
+   than 90 days out, or one that clashes with the file's upload folder,
+   counts as no date. Each upcoming packet is then downloaded once and
+   kept only if its text mentions an applicant or owner ("Applicant:",
+   "property owner", "owner of record", an appellant, a licensee); the
+   text around that mention is saved as `applicant_mention`, and the
+   review result is recorded from the same download. A scanned PDF has no
+   text to check and isn't kept. A site that
+   answers but refuses automated access is marked `blocked` rather than
+   `error`: it is alive, just unreadable by the crawler. A town marked
+   `excluded` is skipped by every crawl, including `--recheck`, until you
+   click "Mark for re-check" on its page. Three fallback
+   mechanisms beyond a single-page scan (requests to CivicPlus, which hosts
+   hundreds of these towns, are limited to one a second across all workers):
    - **Sub-page following**: a page that looks like an individual meeting
      detail row (matches a date or "meeting"/"agenda" text) gets visited too,
      up to `FOLLOW_LIMIT`.
@@ -31,24 +55,59 @@ municipal sites.
      links one level deep before giving up — some sites bury the real link
      behind a multi-level government dropdown menu rather than linking it
      from the homepage at all.
-   - **PDF-embedded-link following**: once a packet PDF is confirmed, that
+   - **PDF-embedded-link following**: once an upcoming packet PDF is kept, that
      PDF's own content is scanned for links to *other* PDFs — both real
      link annotations and plain-text URLs printed in the body. Some
      municipalities host the actual packet at a separate URL that's only
      ever referenced from inside the agenda PDF, never from any HTML page.
+     Only links to the same town's site are followed, and each linked PDF
+     must mention an applicant or owner too.
    Concurrent (thread pool, `--workers`, default 20) — see the module
    docstring for the single-writer-thread architecture that keeps SQLite
    from locking up under concurrent crawls.
-3. **`src/review_packets.py`** + **`src/pdf_review.py`** — best-effort review
-   of each packet's PDF: native text extraction (pypdf) first, OCR
-   (Tesseract + Poppler, see Setup) as a fallback when the PDF has no text
-   layer at all (i.e. it's a scanned image). Flags a packet as `priority`
-   when its text names a specific applicant/owner *and* a contact email —
-   for license/permit-style board types specifically, this same check gates
-   whether the packet is even saved in the first place (see
-   `passes_license_content_gate`), since routine agendas never contain this
-   combination but genuine applications do.
-4. **`src/export_seed_db.py`** — exports the static, safe-to-ship tables
+3. **`src/audit_towns.py`** — visits every municipality's site, trying its
+   http/https and www variants, and runs the crawler on the live ones, to
+   give each town one verdict in `town_audit`: `dead`, `bad_cert`,
+   `blocked`, `no_agenda`, `no_docs`, `stale`, `undated` or `valid`.
+   Auditing deletes nothing; `--report` summarizes, and
+   `--remove <verdict ...>` deletes those towns with their packets (a
+   preview unless `--yes` is added). Resumable: towns already audited are
+   skipped unless `--fresh` or `--retry <verdict>`.
+4. **`src/ingest_ceqanet.py`** — California's CEQAnet environmental review
+   register, the one place every California city and county files its
+   CEQA documents. A daily CSV gives every filing; a city's or county's
+   filing that falls under one of the keywords (a rezone, use permit,
+   subdivision, site plan or plan change for the Planning Commission, a
+   variance for the Zoning Board, alcohol sales for Liquor License) is
+   marked a lead in `ceqa_filings`, whoever the applicant is. For each
+   lead, its CEQAnet page is read once for the project applicant and the
+   attachments (`ceqa_attachments`), and the best one is picked as
+   `primary_pdf`: the environmental document itself, then a notice, then
+   an appendix, never a transmittal or summary form. That pick is checked
+   to really be a PDF. One request a second; `--report` lists the leads.
+   See `docs/statewide-directories.md` for the other state registers
+   researched.
+5. **`src/extract_details.py`** — for a date or a range (`--date`,
+   `--from`/`--to`), reads the PDFs of the town packets meeting then and of
+   the upcoming CEQAnet leads whose hearing (or, with none found, comment
+   close) falls then, and writes what's in them to
+   `data/extracts/<dates>.md` plus the same as JSON: applicants, owners,
+   addresses, parcels, case numbers, hearing time, the request, and the
+   text around each applicant mention. `--url` reads one document. By
+   default Claude Haiku 5.5 reads each document (`--engine haiku`, needs
+   `ANTHROPIC_API_KEY` in `.env`) and returns one item per application, each with its
+   own applicants, site, parcels, case numbers and request; a scanned PDF
+   is sent as the PDF, so its pages get read too. Each run prints its
+   token use and cost (about $0.003–0.005 a document). Without a key, or
+   with `--engine rules`, the pattern rules run instead. Each document's
+   result is stored (`extractions`), so a later run that covers it again
+   reuses it for free: a CEQAnet attachment never changes, and a town's
+   packet is re-read only if the server reports a different file or its
+   bytes differ (an amended agenda). `--refresh`, or "re-read already
+   extracted" on the dashboard, reads everything again. Either way,
+   confirm against the linked PDF; the extracts name applicants, so
+   `data/extracts/` isn't committed.
+6. **`src/export_seed_db.py`** — exports the static, safe-to-ship tables
    (`municipalities`, `meetings`, `packets`, `blocked_sources`) into a
    separately-committed `data/muni_seed.db`. `data/muni.db` itself is never
    committed — it also holds the live 2FA secret and, once used, real
@@ -56,50 +115,38 @@ municipal sites.
    from `muni_seed.db` the first time anything runs on a machine that
    doesn't have one yet (e.g. a freshly cloned VPS), so the multi-year
    scraping effort doesn't have to be repeated per deployment.
-5. **`src/webapp.py`** — the dashboard: start/stop the crawl and review
-   engines with live log tails, browse municipalities/packets with filters
-   (state, board type, date range, priority, reviewed status), retry
+7. **`src/webapp.py`** — the dashboard: start/stop the crawl and the PDF
+   extraction with live log tails (extraction results open as pages, or
+   download as `.md`/`.json`), browse municipalities/packets with filters
+   (state, board type, date range, priority, reviewed status; a link you
+   open drops out of the default list and is deleted at the end of the
+   next crawl pass, without coming back on later crawls), retry
    blocked state-directory sources, and the invoice generator (below).
 
 ## Setup
 
 ```bash
 python -m venv venv
-venv\Scripts\pip install -e ".[ocr]"    # [ocr] optional — see OCR below
+venv\Scripts\pip install -e .
 venv\Scripts\python -m playwright install chromium   # only for JS-rendered/bot-blocked scrapers
 
 venv\Scripts\python src/build_index.py               # Wikidata seed (~100 major cities nationwide)
 venv\Scripts\python src/scrapers/<state>.py           # repeat per state — see State coverage below
 ```
 
+Secrets and settings go in a `.env` file at the project root, never
+committed: copy `.env.example` to `.env` and fill in `ANTHROPIC_API_KEY`
+(for Claude extraction). `EXTRACT_MODEL` picks the model that reads PDFs
+(`claude-haiku-5-5` by default; `claude-sonnet-5-5` or `claude-opus-5-5`
+read harder documents better and cost about 20x or 40x more) and
+`EXTRACT_EFFORT` how hard it thinks (`low` by default). Every script
+reads `.env` at startup, and a variable already set in the environment
+takes precedence.
+
 `data/muni.db` is a plain SQLite file — inspect it with any SQLite browser or
 `sqlite3 data/muni.db`. On a fresh clone it doesn't exist yet; it's created
 and auto-seeded from the committed `data/muni_seed.db` the first time
-anything connects (webapp, crawl, review, or any scraper).
-
-### OCR (optional)
-
-Native PDF text extraction (pypdf) handles the large majority of packets —
-OCR is only a fallback for scanned-image PDFs with no text layer at all.
-Requires two system binaries this project does not install for you:
-
-- **Tesseract**: https://github.com/UB-Mannheim/tesseract/wiki — the Windows
-  installer supports a silent, no-admin-rights install to a per-user
-  directory (`tesseract-ocr-w64-setup-*.exe /S /D=C:\Users\<you>\AppData\Local\Programs\Tesseract-OCR`),
-  though it may install to `C:\Program Files\Tesseract-OCR` instead depending
-  on whether UAC grants elevation. `pdf_review.py` checks both locations (and
-  PATH) automatically — no environment-variable changes needed.
-- **Poppler** (for `pdf2image`'s PDF→image rendering): a portable Windows
-  build, e.g. https://github.com/oschwartz10612/poppler-windows/releases —
-  unzip anywhere; `pdf_review.py` also checks
-  `%LOCALAPPDATA%\Programs\poppler\poppler-*\Library\bin\` automatically
-  (globbed, not version-pinned, so a later upgrade doesn't need a code
-  change).
-
-If neither is found, OCR is skipped and `review_method` reports
-`ocr_unavailable` rather than failing — this whole module is a best-effort
-pass regardless (OCR text can carry misrecognized punctuation/spacing, so
-findings are leads to review, not confirmed facts).
+anything connects (webapp, crawl, or any scraper).
 
 ## Running the dashboard
 
@@ -114,14 +161,15 @@ one, delete the row directly (`DELETE FROM auth_totp` in `data/muni.db`),
 which the dashboard has no button for on purpose (this is a security reset,
 not a routine action).
 
-From the dashboard you can start/stop the crawl and review engines (with
-live log tails), browse/filter municipalities and packets, retry blocked
-state-directory sources, and manage the invoice generator.
+From the dashboard you can start/stop the crawl and the PDF extraction
+(with live log tails), open the extraction results, browse/filter
+municipalities and packets, retry blocked state-directory sources, and
+manage the invoice generator.
 
 ### Running on Windows via Task Scheduler
 
 `install.ps1` registers the webapp (persistent, starts at logon) and the
-crawl/review engines (daily batch jobs at 2 AM) as Windows Scheduled Tasks,
+crawl (a daily batch job at 2 AM) as Windows Scheduled Tasks,
 so they survive reboots without a terminal window staying open:
 
 ```powershell
@@ -137,7 +185,7 @@ times. Under `pythonw.exe`, `sys.stdout`/`sys.stderr` start out as `None` —
 each entry point calls `db.redirect_console_if_headless()` as close to the
 top of the file as possible (before any third-party imports that could
 themselves fail) so a crash still lands in `data/webapp.log` /
-`data/crawl_engine.log` / `data/review_engine.log` instead of vanishing
+`data/crawl_engine.log` / `data/extract_engine.log` instead of vanishing
 with zero trace. Re-running the installer also cleans up orphaned processes
 from manually-started instances (matched by entry-point script name, not
 just the full project path, so a `cd project && python src\webapp.py`-style

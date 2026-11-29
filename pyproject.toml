@@ -1,7 +1,7 @@
 [project]
 name = "muni-packet-crawler"
 version = "0.1.0"
-description = "Nationwide crawler for municipal Planning/Zoning/Historic/Licensing board meeting packets — discovers municipal websites, crawls their agenda pages, and extracts upcoming meeting packets, with a local control-panel UI."
+description = "Nationwide crawler for municipal Planning and Zoning board meeting packets — discovers municipal websites, crawls their agenda pages, and extracts upcoming meeting packets, with a local control-panel UI."
 requires-python = ">=3.11"
 dependencies = [
     "requests>=2.31",
@@ -12,22 +12,19 @@ dependencies = [
     "pyotp>=2.9",
     "qrcode>=7.4",
     "reportlab>=4.0",
-]
-
-[project.optional-dependencies]
-ocr = [
-    "pytesseract>=0.3",
-    "pdf2image>=1.17",
     "Pillow>=10.0",
+    "anthropic>=2.14",
 ]
 
 [project.scripts]
 muni-build-index = "build_index:main"
 muni-crawl = "crawl_sites:main"
-muni-review-packets = "review_packets:main"
 muni-list-upcoming = "list_upcoming:main"
 muni-webapp = "webapp:main"
 muni-export-seed = "export_seed_db:main"
+muni-audit-towns = "audit_towns:main"
+muni-ingest-ceqanet = "ingest_ceqanet:main"
+muni-extract = "extract_details:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -39,10 +36,12 @@ py-modules = [
     "list_upcoming",
     "webapp",
     "pdf_review",
-    "review_packets",
     "auth",
     "invoices",
     "export_seed_db",
+    "audit_towns",
+    "ingest_ceqanet",
+    "extract_details",
 ]
 
 [tool.setuptools.packages.find]

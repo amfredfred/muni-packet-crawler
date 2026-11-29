@@ -1,13 +1,42 @@
 """SQLite schema and connection helper for the municipality/meeting/packet pipeline."""
 
+import os
 import shutil
 import sqlite3
 import sys
 import threading
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent.parent / "data" / "muni.db"
+BASE_DIR = Path(__file__).resolve().parent.parent
+DB_PATH = BASE_DIR / "data" / "muni.db"
 DATA_DIR = DB_PATH.parent
+ENV_PATH = BASE_DIR / ".env"
+
+
+def load_env_file(path: Path = ENV_PATH) -> None:
+    """Reads KEY=VALUE lines from the project's .env (never committed: it
+    holds ANTHROPIC_API_KEY) into the environment. A variable already set
+    outside wins, and an empty value is skipped, so a blank template line
+    doesn't hide a key set elsewhere. Every script imports this module
+    first, so they all see it, and so do the engines the dashboard starts."""
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip().removeprefix("export ").strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key and value and not os.environ.get(key):
+            os.environ[key] = value
+
+
+load_env_file()
 
 # A fresh deployment (e.g. a VPS clone) has no muni.db yet — only the
 # committed snapshot of the static tables (see export_seed_db.py). muni.db
@@ -76,27 +105,6 @@ CREATE TABLE IF NOT EXISTS packets (
 -- get out of sync. To allow a new registration, delete the row directly
 -- (sqlite3 data/muni.db "DELETE FROM auth_totp") and the webapp falls back
 -- to showing the setup page again on the next visit.
--- One row per applicant/contact record found inside a packet's PDF (or a
--- PDF it links to) by applicant_extract.py — a packet can yield zero, one,
--- or several (e.g. a multi-item agenda where several sub-documents each
--- name a different applicant). email is NOT NULL because the extractor
--- itself enforces the "no email = not valid" rule before ever inserting a
--- row — there's no reason to store what was already filtered out.
-CREATE TABLE IF NOT EXISTS packet_applicants (
-    id INTEGER PRIMARY KEY,
-    packet_id INTEGER NOT NULL REFERENCES packets(id),
-    name TEXT,
-    email TEXT NOT NULL,
-    address TEXT,
-    phone TEXT,
-    property_address TEXT,
-    summary TEXT,
-    source_url TEXT,
-    extracted_at TEXT DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE INDEX IF NOT EXISTS idx_packet_applicants_packet ON packet_applicants(packet_id);
-
 CREATE TABLE IF NOT EXISTS auth_totp (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     secret TEXT NOT NULL,
@@ -120,6 +128,114 @@ CREATE TABLE IF NOT EXISTS blocked_sources (
     UNIQUE(state, url)
 );
 
+-- Packet URLs already opened in the app. prune_stale_packets moves them
+-- here and deletes the packet; the crawler skips any URL listed, otherwise
+-- the next pass would simply find the same link and add it back.
+CREATE TABLE IF NOT EXISTS opened_links (
+    url TEXT PRIMARY KEY,
+    opened_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+-- One row per municipality from the last town audit (audit_towns.py): is
+-- the site alive, and does the crawler find any meeting documents of a
+-- tracked board on it. final_url is where the official URL ended up after
+-- redirects and http/https/www variants, which may be a new domain.
+CREATE TABLE IF NOT EXISTS town_audit (
+    municipality_id INTEGER PRIMARY KEY REFERENCES municipalities(id) ON DELETE CASCADE,
+    verdict TEXT NOT NULL,
+    detail TEXT,
+    final_url TEXT,
+    upcoming_docs INTEGER DEFAULT 0,
+    recent_docs INTEGER DEFAULT 0,
+    old_docs INTEGER DEFAULT 0,
+    undated_docs INTEGER DEFAULT 0,
+    sample_doc_url TEXT,
+    sample_doc_title TEXT,
+    checked_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+-- California environmental filings from CEQAnet (ingest_ceqanet.py), one
+-- row per document. Every California agency files its CEQA documents with
+-- this one state register, so it covers every city and county at once.
+-- is_lead marks an upcoming item: a city's or county's filing that falls
+-- under one of the project's keywords (keywords: Planning Commission,
+-- Zoning Board, Liquor License, ...), whoever the applicant is, and whose
+-- decision is still ahead — not an exemption or approval, and no decision
+-- filed for its project since. hearing_date is the hearing named in its
+-- description or notice, when one is; lead_reason says why a filing is or
+-- isn't a lead. The rest are kept too, so the rule can change without
+-- fetching again. raw_json is the full CSV row.
+CREATE TABLE IF NOT EXISTS ceqa_filings (
+    id INTEGER PRIMARY KEY,
+    portal_url TEXT NOT NULL UNIQUE,
+    sch_number TEXT NOT NULL,
+    doc_type TEXT NOT NULL,
+    title TEXT,
+    description TEXT,
+    lead_agency TEXT,
+    received TEXT,
+    review_ends TEXT,
+    hearing_date TEXT,
+    hearing_source TEXT,
+    hearing_checked INTEGER,
+    cities TEXT,
+    counties TEXT,
+    parcels TEXT,
+    actions TEXT,
+    keywords TEXT,
+    is_lead INTEGER NOT NULL DEFAULT 0,
+    municipality_id INTEGER REFERENCES municipalities(id) ON DELETE SET NULL,
+    applicant_name TEXT,
+    applicant_org TEXT,
+    applicant_email TEXT,
+    applicant_phone TEXT,
+    has_private_applicant INTEGER,
+    lead_reason TEXT,
+    primary_pdf_url TEXT,
+    primary_pdf_title TEXT,
+    primary_pdf_verified INTEGER,
+    details_fetched_at TEXT,
+    raw_json TEXT NOT NULL,
+    ingested_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_ceqa_filings_received ON ceqa_filings(received);
+
+-- What extract_details.py found in each document, per model ('rules' for
+-- the pattern rules), so a later run reuses it instead of reading the
+-- document again. doc_key is the CEQAnet record or the packet's address;
+-- fingerprint is what the server said about the file (ETag, date, size)
+-- and content_hash the file's bytes, either of which shows it unchanged.
+-- result_json holds the fields, Claude's items and token use.
+CREATE TABLE IF NOT EXISTS extractions (
+    id INTEGER PRIMARY KEY,
+    doc_key TEXT NOT NULL,
+    model TEXT NOT NULL,
+    fingerprint TEXT,
+    content_hash TEXT,
+    result_json TEXT NOT NULL,
+    input_tokens INTEGER DEFAULT 0,
+    output_tokens INTEGER DEFAULT 0,
+    extracted_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(doc_key, model)
+);
+
+-- Every attachment listed on a filing's CEQAnet page. kind is document
+-- (the environmental document itself), notice (intent/availability/hearing
+-- notices), appendix, or form (transmittal and summary forms); the filing's
+-- primary_pdf is the best of these, never a form.
+CREATE TABLE IF NOT EXISTS ceqa_attachments (
+    id INTEGER PRIMARY KEY,
+    filing_id INTEGER NOT NULL REFERENCES ceqa_filings(id) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    title TEXT,
+    group_label TEXT,
+    file_type TEXT,
+    size_kb INTEGER,
+    kind TEXT,
+    is_primary INTEGER DEFAULT 0,
+    UNIQUE(filing_id, url)
+);
+
 """
 
 # Added after the initial schema — kept as migrations rather than folded into
@@ -134,24 +250,36 @@ MIGRATIONS = [
     # that referenced it. municipality_id + a real dedup index fixes that.
     ("packets", "municipality_id", "ALTER TABLE packets ADD COLUMN municipality_id INTEGER"),
     ("packets", "board_type", "ALTER TABLE packets ADD COLUMN board_type TEXT"),
-    # PDF content review (see pdf_review.py / review_packets.py): NULL
+    # PDF content review (set by crawl_sites.keep_applicant_packets): NULL
     # review_method means not yet reviewed. priority=1 is the actionable
     # signal — a packet whose PDF names a specific applicant/owner (e.g. a
     # liquor-license application), surfaced for follow-up ahead of routine
-    # agendas. This is a best-effort text/OCR heuristic, not a verified fact.
+    # agendas. This is a best-effort text heuristic, not a verified fact.
     ("packets", "review_method", "ALTER TABLE packets ADD COLUMN review_method TEXT"),
     ("packets", "applicant_snippet", "ALTER TABLE packets ADD COLUMN applicant_snippet TEXT"),
     ("packets", "priority", "ALTER TABLE packets ADD COLUMN priority INTEGER DEFAULT 0"),
-    # Applicant extraction (see applicant_extract.py / extract_engine.py):
-    # NULL = not yet run. 'extracted' means >=1 packet_applicants row was
-    # saved for this packet; 'no_applicants' means it ran but found nothing
-    # with a valid email; 'error' means the fetch/parse itself failed.
-    ("packets", "extraction_status", "ALTER TABLE packets ADD COLUMN extraction_status TEXT"),
-    ("packets", "extracted_at", "ALTER TABLE packets ADD COLUMN extracted_at TEXT"),
+    # The text around the applicant or owner mention that got a packet kept
+    # (crawl_sites.keep_applicant_packets) — why it qualified, for checking.
+    ("packets", "applicant_mention", "ALTER TABLE packets ADD COLUMN applicant_mention TEXT"),
+    ("ceqa_filings", "has_private_applicant", "ALTER TABLE ceqa_filings ADD COLUMN has_private_applicant INTEGER"),
+    ("ceqa_filings", "lead_reason", "ALTER TABLE ceqa_filings ADD COLUMN lead_reason TEXT"),
+    ("ceqa_filings", "keywords", "ALTER TABLE ceqa_filings ADD COLUMN keywords TEXT"),
+    ("ceqa_filings", "hearing_date", "ALTER TABLE ceqa_filings ADD COLUMN hearing_date TEXT"),
+    ("ceqa_filings", "hearing_source", "ALTER TABLE ceqa_filings ADD COLUMN hearing_source TEXT"),
+    ("ceqa_filings", "hearing_checked", "ALTER TABLE ceqa_filings ADD COLUMN hearing_checked INTEGER"),
 ]
 
 
 def _apply_migrations(conn: sqlite3.Connection) -> None:
+    # Clears tables left behind by features that were removed.
+    conn.execute("DROP TABLE IF EXISTS packet_applicants")
+    conn.execute("DROP TRIGGER IF EXISTS block_removed_municipalities")
+    conn.execute("DROP TABLE IF EXISTS removed_municipalities")
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(packets)")}
+    for column in ("extraction_status", "extracted_at"):
+        if column in existing:
+            conn.execute(f"ALTER TABLE packets DROP COLUMN {column}")
+
     for table, column, ddl in MIGRATIONS:
         existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
         if column not in existing:

@@ -3,6 +3,9 @@ __pycache__/
 venv/
 *.egg-info/
 
+# Local secrets (ANTHROPIC_API_KEY); .env.example shows the format.
+.env
+
 # muni.db itself is never committed: once 2FA setup completes it also
 # holds the live TOTP secret in auth_totp. The genuinely static,
 # safe-to-ship part — municipalities, meetings, packets, blocked_sources —
@@ -22,3 +25,9 @@ data/*.log
 
 # Real generated invoices (personal/business documents), not source.
 data/invoice_backups/
+
+# Database backups hold the live TOTP secret, same as muni.db itself.
+data/backups/
+
+# PDF detail extracts (extract_details.py) name applicants and their contacts.
+data/extracts/
