@@ -31,10 +31,10 @@
     <input type="number" name="limit" placeholder="limit (optional)" style="width:140px">
     <label class="muted" style="font-size:13px"><input type="checkbox" name="recheck" value="1"> re-check already-crawled</label>
     <label class="muted" style="font-size:13px"><input type="checkbox" name="forever" value="1" onchange="document.getElementById('crawl-interval').disabled = !this.checked"> loop forever</label>
-    <input type="number" id="crawl-interval" name="interval" placeholder="interval sec (default 60)" style="width:170px" disabled>
+    <label class="muted" style="font-size:13px">every <input type="number" id="crawl-interval" name="interval" value="86400" min="60" step="60" style="width:100px" disabled> sec (86400 = once a day)</label>
     <button type="submit">Start crawl</button>
   </form>
-  <p class="muted" style="font-size:12px; margin-top:6px">Leave "re-check" unchecked to only crawl municipalities never checked before — if everything's already been crawled, that finds nothing to do and exits immediately. "Loop forever" keeps re-crawling on the given interval until you click Stop.</p>
+  <p class="muted" style="font-size:12px; margin-top:6px">Every pass starts with CEQAnet (California filings: adds new upcoming leads and closes finished ones), then crawls the towns. CEQAnet is skipped only when you pick a single state other than California. Leave "re-check" unchecked to crawl only towns never checked before; once every town has been crawled, that pass does CEQAnet and nothing else. "Loop forever" repeats the pass on the interval (once a day by default) until you click Stop, and from the second pass on it re-checks every town.</p>
   {% endif %}
   {% if engines.crawl.log_tail %}
   <details style="margin-top:10px" {{ 'open' if engines.crawl.running }}>

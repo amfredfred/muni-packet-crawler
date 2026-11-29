@@ -1088,11 +1088,13 @@ def main() -> None:
         "after the first behaves like --recheck, since 'unchecked' rows would "
         "otherwise run out after the first pass.",
     )
+    # A day: towns post agendas about a week ahead, so a daily pass misses
+    # nothing, while back-to-back passes re-crawl 931 sites for no gain.
     parser.add_argument(
         "--interval",
         type=float,
-        default=60.0,
-        help="Seconds to sleep between passes when --forever is set (default 60)",
+        default=86400.0,
+        help="Seconds to sleep between passes when --forever is set (default 86400, once a day)",
     )
     args = parser.parse_args()
 
