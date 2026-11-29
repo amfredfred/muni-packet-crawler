@@ -132,8 +132,12 @@ function Invoke-ForComponent([string]$component, [string]$action, [bool]$boot) {
                 $scriptArgs  = "`"$(Join-Path $ProjectDir 'src\crawl_sites.py')`" --forever"
                 $persistent  = $true
             } else {
-                $description = "Muni Packet Crawler - crawls municipal sites for meeting packets (recurring daily batch)"
-                $scriptArgs  = "`"$(Join-Path $ProjectDir 'src\crawl_sites.py')`""
+                # --recheck: every town is crawled each night. Without it a
+                # nightly run would only visit towns never checked, which
+                # after the first pass is none of them, and new agendas
+                # would never be found (only the CEQAnet step would run).
+                $description = "Muni Packet Crawler - CEQAnet, then every town's meeting packets (recurring daily batch)"
+                $scriptArgs  = "`"$(Join-Path $ProjectDir 'src\crawl_sites.py')`" --recheck"
                 $persistent  = $false
             }
         }
@@ -163,13 +167,14 @@ function Invoke-ForComponent([string]$component, [string]$action, [bool]$boot) {
         # SO_REUSEADDR, so a second instance binding the same port doesn't
         # even error — it just silently coexists, and which one actually
         # answers a given request becomes unpredictable. Matching on the
-        # known entry-point script names catches both launch styles.
-        $escapedDir = [regex]::Escape($ProjectDir)
-        $scriptNames = "webapp\.py|crawl_sites\.py"
+        # known entry-point script names catches both launch styles. Only
+        # those: matching anything run from $ProjectDir also stopped VS
+        # Code's formatter servers, which run from this project's venv.
+        $scriptNames = "src[\\/](webapp|crawl_sites)\.py|muni-(webapp|crawl)(\.exe)?\b"
         Get-CimInstance Win32_Process | Where-Object {
             $_.ProcessId -ne $PID -and
             $_.CommandLine -and
-            ($_.CommandLine -match $escapedDir -or $_.CommandLine -match $scriptNames) -and
+            $_.CommandLine -match $scriptNames -and
             ($_.Name -like "muni-*" -or $_.Name -like "python*")
         } | ForEach-Object {
             Write-Host "  Stopping orphan PID $($_.ProcessId): $($_.Name)"
@@ -231,9 +236,8 @@ function Invoke-ForComponent([string]$component, [string]$action, [bool]$boot) {
         } else {
             # Daily recurring batch job - runs to completion, no restart
             # policy needed since a mid-run failure just gets picked up
-            # again at the next scheduled run (the crawl resumes from
-            # "not yet processed" state, never redoing finished work
-            # unless --recheck is passed manually).
+            # again at the next scheduled run, which crawls every town
+            # again anyway (--recheck, see the crawl component above).
             $trigger = New-ScheduledTaskTrigger -Daily -At 2:00AM
             $settings = New-ScheduledTaskSettingsSet `
                 -MultipleInstances  IgnoreNew `
