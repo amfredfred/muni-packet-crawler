@@ -370,6 +370,16 @@ def extract_file(filename: str):
     )
 
 
+def _describe_interval(seconds: float) -> str:
+    """'once a day', 'every 6 h', 'every 90 s' for the running-crawl label."""
+    if seconds == 86400:
+        return "once a day"
+    for unit, size in (("d", 86400), ("h", 3600), ("min", 60)):
+        if seconds >= size and seconds % size == 0:
+            return f"every {seconds / size:g} {unit}"
+    return f"every {seconds:g} s"
+
+
 @app.route("/engine/<name>/start", methods=["POST"])
 def engine_start(name: str):
     if name not in ENGINES:
@@ -389,6 +399,8 @@ def engine_start(name: str):
         recheck = request.form.get("recheck") == "1"
         forever = request.form.get("forever") == "1"
         interval = request.form.get("interval", "").strip()
+        if not state or state == "California":
+            desc_parts.append("CEQAnet first")
         if state:
             args += ["--state", state]
             desc_parts.append(state)
@@ -401,9 +413,16 @@ def engine_start(name: str):
         if forever:
             args += ["--forever"]
             desc_parts.append("loop forever")
-            if interval:
-                args += ["--interval", interval]
-                desc_parts.append(f"every {interval}s")
+            try:
+                seconds = float(interval) if interval else 86400.0
+            except ValueError:
+                flash("The crawl interval must be a number of seconds.")
+                return redirect(url_for("dashboard"))
+            if seconds < 60:
+                flash("The crawl interval must be at least 60 seconds.")
+                return redirect(url_for("dashboard"))
+            args += ["--interval", f"{seconds:g}"]
+            desc_parts.append(_describe_interval(seconds))
     elif name == "extract":
         try:
             start = date.fromisoformat(request.form.get("date_from", "").strip())
