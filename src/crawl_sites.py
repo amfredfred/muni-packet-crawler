@@ -1102,8 +1102,9 @@ def main() -> None:
     parser.add_argument(
         "--interval",
         type=float,
-        default=60.0,
-        help="Seconds to pause between passes when --forever is set (default 60)",
+        default=1800.0,
+        help="Seconds to pause between passes when --forever is set (default 1800, half an hour: "
+        "a pass takes about that long, and agendas go up about a week ahead)",
     )
     args = parser.parse_args()
 
@@ -1124,7 +1125,8 @@ def main() -> None:
                 run_once(conn, args)
             except Exception as e:
                 print(f"pass {pass_num} failed: {e}")
-            print(f"pass {pass_num} finished; next pass in {args.interval:g}s (Ctrl+C to stop)", flush=True)
+            wait = f"{args.interval / 60:g} min" if args.interval >= 60 else f"{args.interval:g}s"
+            print(f"pass {pass_num} finished at {time.strftime('%H:%M')}; next pass in {wait} (Ctrl+C to stop)", flush=True)
             try:
                 time.sleep(args.interval)
             except KeyboardInterrupt:

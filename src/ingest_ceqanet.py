@@ -31,6 +31,12 @@ usually with a named applicant and the documents attached.
      usually names the hearing), then in a small primary document. A lead
      whose hearing has passed, or whose comment period ended long ago with
      no hearing named, is closed.
+  5. When the search in step 1 can't be read (since December 2026 it sits
+     behind a bot check; the document and project pages don't), the saved
+     leads are still kept current: closed when their hearing has passed or
+     their project page lists a later exemption or determination, and
+     their pages read if they weren't yet (see update_saved_leads). No new
+     leads come in until the search works again.
 
 Requests go out one a second, identified as this crawler.
 
@@ -564,6 +570,8 @@ def fetch_details(cur, filing_id: int, portal_url: str, description: str) -> str
 
 STALE_REVIEW_DAYS = 60
 STALE_UNDATED_DAYS = 90
+DECIDED_REASON = "decided: its project has filed an exemption or determination since"
+PROJECT_RECHECK_HOURS = 24
 
 
 def close_finished(cur) -> None:
@@ -573,12 +581,13 @@ def close_finished(cur) -> None:
     long ago (or they have no dates at all and are months old)."""
     cur.execute(
         """
-        UPDATE ceqa_filings SET is_lead = 0, lead_reason = 'decided: its project has filed an exemption or determination since'
+        UPDATE ceqa_filings SET is_lead = 0, lead_reason = ?
         WHERE is_lead = 1 AND EXISTS (
             SELECT 1 FROM ceqa_filings d
             WHERE d.sch_number = ceqa_filings.sch_number AND d.doc_type IN ('NOE', 'NOD') AND d.received >= ceqa_filings.received
         )
-        """
+        """,
+        (DECIDED_REASON,),
     )
     cur.execute("UPDATE ceqa_filings SET is_lead = 0, lead_reason = 'hearing date passed' WHERE is_lead = 1 AND hearing_date < date('now')")
     cur.execute(
@@ -629,10 +638,96 @@ def repick_primaries(cur) -> int:
     return changed
 
 
+def project_documents(sch_number: str) -> list[tuple[str, str | None]] | None:
+    """(document type, date received) of every filing in a project, from its
+    CEQAnet project page (/Project/<SCH number>); None when the page can't
+    be read."""
+    try:
+        resp = get(f"{BASE_URL}/Project/{sch_number}", timeout=PAGE_TIMEOUT)
+    except requests.RequestException:
+        return None
+    if resp.status_code != 200:
+        return None
+    for table in BeautifulSoup(resp.text, "html.parser").find_all("table"):
+        rows = table.find_all("tr")
+        head = [c.get_text(" ", strip=True).lower() for c in rows[0].find_all(["th", "td"])] if rows else []
+        if "type" not in head or "received" not in head:
+            continue
+        kind, received = head.index("type"), head.index("received")
+        docs = []
+        for tr in rows[1:]:
+            cells = [c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])]
+            if len(cells) > max(kind, received):
+                docs.append((cells[kind].upper(), parse_date(cells[received])))
+        return docs
+    return None
+
+
+def update_saved_leads(conn) -> None:
+    """What can still be done when the filing search can't be read: since
+    December 2026 CEQAnet's /Search sits behind a bot check, while its
+    document and project pages stay open. Closes the leads whose hearing has
+    passed or whose comments ended long ago, closes the ones whose project
+    page now lists a notice of exemption or determination (the project has
+    been decided, which the search would have shown), and reads the lead
+    pages that weren't read yet. Each lead's pages are read at most once a
+    day. New filings, and so new leads, only come with the search."""
+    cur = conn.cursor()
+    close_finished(cur)
+    conn.commit()
+    due = cur.execute(
+        """
+        SELECT id, sch_number, received, portal_url, COALESCE(description, ''),
+               details_fetched_at IS NULL OR hearing_checked IS NULL OR primary_pdf_url IS NULL
+                   OR COALESCE(primary_pdf_verified, 0) = 0
+        FROM ceqa_filings
+        WHERE is_lead = 1 AND (project_checked_at IS NULL OR project_checked_at < datetime('now', ?))
+        ORDER BY received DESC
+        """,
+        (f"-{PROJECT_RECHECK_HOURS} hours",),
+    ).fetchall()
+    print(f"checking {len(due)} saved lead(s) not checked in the last {PROJECT_RECHECK_HOURS} hours", flush=True)
+    decided = read = 0
+    for fid, sch, received, portal_url, description, unread in due:
+        # Network first, writes after, as in fetch_details: the database is
+        # never held locked while waiting on CEQAnet.
+        docs = project_documents(sch) if sch else None
+        if docs and received and any(kind in ("NOE", "NOD") and when and when >= received for kind, when in docs):
+            cur.execute("UPDATE ceqa_filings SET is_lead = 0, lead_reason = ?, project_checked_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (DECIDED_REASON, fid))
+            conn.commit()
+            decided += 1
+            print(f"  {sch}: decided (a notice of exemption or determination is on its project page)", flush=True)
+            continue
+        if unread and portal_url:
+            outcome = fetch_details(cur, fid, portal_url, description)
+            read += 1
+            print(f"  {sch}: read its page -> {outcome}", flush=True)
+        if docs is not None or not sch:
+            cur.execute("UPDATE ceqa_filings SET project_checked_at = CURRENT_TIMESTAMP WHERE id = ?", (fid,))
+        conn.commit()
+    close_finished(cur)
+    conn.commit()
+    upcoming = cur.execute("SELECT COUNT(*), SUM(hearing_date IS NOT NULL) FROM ceqa_filings WHERE is_lead = 1").fetchone()
+    print(f"{decided} lead(s) closed as decided, {read} lead page(s) read; "
+          f"{upcoming[0]} upcoming lead(s), {upcoming[1] or 0} with a hearing date", flush=True)
+
+
 def run(conn, start: date, end: date, details: bool, refetch: bool = False) -> None:
     cur = conn.cursor()
     print(f"CEQAnet filings received {start} to {end}", flush=True)
-    rows = fetch_csv(start, end)
+    try:
+        rows = fetch_csv(start, end)
+    except requests.RequestException as e:
+        status = getattr(e.response, "status_code", None)
+        why = f"HTTP {status}" + (", a bot check" if status == 403 else "") if status else type(e).__name__
+        print(f"the filing search can't be read ({why}), so no new filings this time; updating the saved leads instead", flush=True)
+        if details:
+            update_saved_leads(conn)
+        else:
+            close_finished(cur)
+            conn.commit()
+        return
     cities = city_municipality_ids(cur)
     saved: list[tuple[int, dict]] = []
     for row in rows:

@@ -64,6 +64,11 @@ ENGINES = {
 EXTRACTS_DIR = BASE_DIR / "data" / "extracts"
 EXTRACT_FILE_RE = re.compile(r"^[\w.\-]+\.(md|json)$")
 EXTRACT_DEFAULT_DAYS = 14
+# How long "loop forever" waits after one pass before starting the next, in
+# seconds (crawl_sites.py --interval). A pass of every town takes about half
+# an hour; agendas go up about a week ahead, so an hour's wait misses none.
+CRAWL_PAUSES = {60: "1 minute", 1800: "30 minutes", 3600: "1 hour"}
+DEFAULT_CRAWL_PAUSE = 1800
 _engine_state: dict[str, dict] = {name: {"proc": None, "desc": ""} for name in ENGINES}
 
 
@@ -301,6 +306,8 @@ def dashboard():
         extract_model=os.environ.get("EXTRACT_MODEL") or "claude-haiku-5-5",
         extract_effort=os.environ.get("EXTRACT_EFFORT") or "low",
         extract_has_key=bool(os.environ.get("ANTHROPIC_API_KEY")),
+        crawl_pauses=CRAWL_PAUSES,
+        default_crawl_pause=DEFAULT_CRAWL_PAUSE,
     )
 
 
@@ -457,8 +464,10 @@ def engine_start(name: str):
             desc_parts.append(f"limit {limit}")
         if forever:
             # Every pass goes through every town, so re-check is implied.
-            args += ["--forever"]
-            desc_parts.append("loop forever, every town each pass")
+            pause = request.form.get("pause", type=int)
+            pause = pause if pause in CRAWL_PAUSES else DEFAULT_CRAWL_PAUSE
+            args += ["--forever", "--interval", str(pause)]
+            desc_parts.append(f"loop forever, every town each pass, {CRAWL_PAUSES[pause]} between passes")
         elif recheck:
             args += ["--recheck"]
             desc_parts.append("recheck")

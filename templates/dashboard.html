@@ -88,17 +88,30 @@
     <fieldset class="field span-2 choices">
       <legend>Mode</legend>
       <label class="choice"><input type="radio" name="mode" value="forever" checked>
-        <span><strong>Loop forever</strong><span class="muted">every town, then start over a minute later</span></span></label>
+        <span><strong>Loop forever</strong><span class="muted">every town, then start over after the pause below</span></span></label>
       <label class="choice"><input type="radio" name="mode" value="recheck">
         <span><strong>One pass, every town</strong><span class="muted">re-crawls towns checked before</span></span></label>
       <label class="choice"><input type="radio" name="mode" value="new">
         <span><strong>One pass, new towns only</strong><span class="muted">towns never crawled; CEQAnet only once all are</span></span></label>
     </fieldset>
-    <div class="span-2 actions"><button type="submit">Start crawl</button></div>
+    <label class="field">Pause between passes
+      <select name="pause" id="crawl-pause">
+        {% for seconds, label in crawl_pauses.items() %}<option value="{{ seconds }}" {{ 'selected' if seconds == default_crawl_pause }}>{{ label }}</option>{% endfor %}
+      </select>
+    </label>
+    <div class="actions end"><button type="submit">Start crawl</button></div>
   </form>
+  <script>
+  // The pause only applies to "Loop forever".
+  document.querySelectorAll('input[name="mode"]').forEach(function (radio) {
+    radio.addEventListener('change', function () {
+      document.getElementById('crawl-pause').disabled = document.querySelector('input[name="mode"]:checked').value !== 'forever';
+    });
+  });
+  </script>
   <details class="note">
     <summary>How the crawl works</summary>
-    <p>Each pass first reads CEQAnet (California filings: adds new upcoming leads and closes finished ones), then the towns. CEQAnet is skipped only when you pick a single state other than California. A packet is kept when its meeting is still ahead and its text mentions an applicant or owner; a scanned PDF with no text is kept for the extraction to read. Agendas go up about a week before a meeting, which is why the loop never waits a day.</p>
+    <p>Each pass first reads CEQAnet (California filings: adds new upcoming leads and closes finished ones), then the towns. CEQAnet is skipped only when you pick a single state other than California. A packet is kept when its meeting is still ahead and its text mentions an applicant or owner; a scanned PDF with no text is kept for the extraction to read. A pass of every town takes about half an hour; "Loop forever" then waits the pause you pick and starts again. Agendas go up about a week before a meeting, so even an hour's pause misses none.</p>
   </details>
   {% endif %}
 

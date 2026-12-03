@@ -85,6 +85,12 @@ municipal sites.
    `primary_pdf`: the environmental document itself, then a notice, then
    an appendix, never a transmittal or summary form. That pick is checked
    to really be a PDF. One request a second; `--report` lists the leads.
+   Since December 2026 the CSV search sits behind a bot check (HTTP 403),
+   which isn't worked around: while it's refused, no new leads come in,
+   but the saved ones are kept current from CEQAnet's document and
+   project pages, which stay open. Once a day per lead, a lead is closed
+   when its project page lists a later notice of exemption or
+   determination, and a lead page not read yet is read.
    See `docs/statewide-directories.md` for the other state registers
    researched.
 5. **`src/extract_details.py`** — for a date or a range (`--date`,

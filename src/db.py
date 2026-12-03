@@ -267,6 +267,9 @@ MIGRATIONS = [
     ("ceqa_filings", "hearing_date", "ALTER TABLE ceqa_filings ADD COLUMN hearing_date TEXT"),
     ("ceqa_filings", "hearing_source", "ALTER TABLE ceqa_filings ADD COLUMN hearing_source TEXT"),
     ("ceqa_filings", "hearing_checked", "ALTER TABLE ceqa_filings ADD COLUMN hearing_checked INTEGER"),
+    # When a lead's CEQAnet project page was last read for a later notice
+    # of exemption or determination (ingest_ceqanet.update_saved_leads).
+    ("ceqa_filings", "project_checked_at", "ALTER TABLE ceqa_filings ADD COLUMN project_checked_at TEXT"),
 ]
 
 
