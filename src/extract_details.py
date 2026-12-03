@@ -24,6 +24,13 @@ same fields by pattern, plus the text around each applicant or owner
 mention so a reader can check them. Either way, treat the fields as leads
 to confirm against the PDF, which is linked.
 
+Only applications with an applicant-side email are written out: the
+applicant's, the owner's, or that of someone acting for them (agent,
+attorney, engineer, contractor), never a public body's (.gov, xx.us,
+cityof...). A CEQAnet filing's register email counts. A document whose text
+holds no such email at all isn't sent to Claude; a scanned one still is,
+since only Claude can read its pages.
+
 Each document is read once: its result is stored in the extractions table
 and reused by later runs at no cost (see ExtractionStore), unless the town
 has replaced the file at the same address or --refresh is given.
@@ -38,7 +45,10 @@ CEQAnet record adds the applicant contact, parcels and description.
     python src/extract_details.py --url https://example.gov/agenda.pdf
     python src/extract_details.py --date 2026-12-10 --out my-file.md   # default: data/extracts/
 
-Output lands in data/extracts/ (not committed: it names applicants).
+Output lands in data/extracts/ (not committed: it names applicants). Running
+the same dates again never overwrites: it writes <dates>_2.md (then _3, ...)
+holding only the applications no earlier run of those dates reported, or
+nothing at all when there's nothing new.
 """
 
 import argparse
@@ -65,7 +75,7 @@ from pypdf import PdfReader, PdfWriter
 import crawl_sites as cs
 import ingest_ceqanet as ic
 from db import DATA_DIR, get_connection
-from pdf_review import document_text, fetch_pdf_bytes
+from pdf_review import ANY_EMAIL_RE, GOVERNMENT_CONTACT_RE, applicant_side_emails, document_text, fetch_pdf_bytes
 
 warnings.filterwarnings("ignore")
 logging.getLogger("pypdf").setLevel(logging.ERROR)  # malformed-PDF chatter
@@ -385,7 +395,13 @@ def analyze(doc: dict, files: list[dict], sources: list[dict], claude: "ClaudeEx
         merge(fields, extract_fields(doc["known"]["description"]))
     notes = [f"{s['title']}: {s['note']}" for s in sources if s["note"]]
     found = {"fields": fields, "read": sources, "notes": notes}
-    if claude is not None:
+    if claude is not None and not may_have_applicant_email(doc, files):
+        # Stored like a read with nothing in it, so it isn't checked again
+        # until the town replaces the file.
+        found.update(ai={"document_kind": "", "board": "", "meeting_date": "", "meeting_time": "", "items": []},
+                     ai_model=claude.model)
+        notes.append(NO_EMAIL_NOTE)
+    elif claude is not None:
         ai, usage, note = claude.extract(doc, files)
         found.update(ai=ai, ai_usage=usage, ai_model=claude.model)
         if note:
@@ -576,14 +592,120 @@ For each item, give only what the document states, and leave a field empty rathe
 - application_types: short names such as "variance", "special permit", "rezone".
 - request: one or two plain sentences on what is being asked.
 - hearing_date: YYYY-MM-DD of the public hearing or board meeting where the item will be decided or considered. Not a comment deadline, a review period, or a CEQA scoping meeting; leave it empty if no such date is given.
-- applicant_contacts: email addresses or phone numbers of the applicant or their agent. Never the city's, county's or lead agency's own contacts, such as a planner's email.
+- applicant_contacts: every email address and phone number given for the applicant, the owner, or someone acting for them (agent, attorney, engineer, architect, contractor), as printed. Include a handwritten one only when every character is legible. Never the city's, county's or lead agency's own contacts, such as a planner's email.
 
 Board members, city staff and the consultants who prepared a document are not applicants. If the document concerns no application at all, return an empty items list."""
 
 
-# A public body's email: planningdepartment@milpitas.gov, etolle@co.slo.ca.us,
-# someone@cityofx.org. Not an applicant's contact.
-GOVERNMENT_CONTACT_RE = re.compile(r"@[\w.\-]*(?:\.gov\b|\.(?:ca|[a-z]{2})\.us\b|cityof|townof|countyof|\.mil\b)", re.I)
+def register_email(doc: dict) -> list[str]:
+    """A CEQAnet filing's applicant email, from the state register."""
+    return applicant_side_emails([doc.get("known", {}).get("applicant_email") or ""])
+
+
+NO_EMAIL_NOTE = "no applicant email anywhere in the text, so not sent to Claude"
+
+
+def may_have_applicant_email(doc: dict, files: list[dict]) -> bool:
+    """False only when every file has a text layer and none of it holds a
+    non-government email: Claude can't find an email that isn't there. A
+    scanned file can't be checked this way, so it still goes to Claude,
+    which reads its pages."""
+    if register_email(doc):
+        return True
+    read = [f for f in files if f["content"] is not None or (f["text"] or "").strip()]
+    if any(not (f["text"] or "").strip() for f in read):
+        return True
+    return bool(applicant_side_emails(f["text"] for f in read))
+
+
+def with_emailed_applicants(result: dict) -> dict | None:
+    """The result cut down to the applications that have an applicant-side
+    email, each with it under "emails"; None when no application has one.
+    A CEQAnet filing is one project, so its register email counts for each
+    of its items."""
+    from_register = register_email(result)
+    if result.get("ai") is not None:
+        items = []
+        for item in result["ai"].get("items") or []:
+            emails = applicant_side_emails(item.get("applicant_contacts")) or from_register
+            if emails:
+                items.append({**item, "emails": emails})
+        if not items:
+            return None
+        return {**result, "ai": {**result["ai"], "items": items}}
+    emails = applicant_side_emails((result.get("fields") or {}).get("emails_near_applicant")) or from_register
+    return {**result, "emails": emails} if emails else None
+
+
+# --- runs of the same dates ---------------------------------------------------------
+
+def _norm(values) -> str:
+    """Values as one comparable string, ignoring order, case, spacing and
+    punctuation ("ZBA 2026-V03" = "zba2026v03")."""
+    return "|".join(sorted({re.sub(r"[^a-z0-9@.]", "", str(v).lower()) for v in values or [] if v}))
+
+
+def _item_key(result: dict, item: dict) -> str:
+    """One application: its document, its emails, and its case numbers, or
+    its applicants when it has none."""
+    return f"{doc_key(result)}#{_norm(item['emails'])}#{_norm(item.get('case_numbers')) or _norm(item.get('applicants'))}"
+
+
+def _doc_key_with_emails(result: dict) -> str:
+    """A pattern-rules result is one finding per document."""
+    return f"{doc_key(result)}#{_norm(result['emails'])}#"
+
+
+def finding_keys(result: dict) -> list[str]:
+    """The keys of a result's applications that have an applicant email,
+    whichever version of this script wrote it."""
+    kept = with_emailed_applicants(result)
+    if kept is None:
+        return []
+    if kept.get("ai") is not None:
+        return [_item_key(kept, item) for item in kept["ai"]["items"]]
+    return [_doc_key_with_emails(kept)]
+
+
+def numbered_run(out_md: Path) -> tuple[Path, int, list[Path]]:
+    """(where this run goes, its number, the JSON of the earlier runs). The
+    first run of some dates is <dates>.md; running the same dates again
+    gives <dates>_2.md, then _3, never overwriting one. A name like
+    "<dates>_haiku.md" given with --out is a different series."""
+    run_re = re.compile(rf"^{re.escape(out_md.stem)}(?:_(\d+))?{re.escape(out_md.suffix)}$")
+    numbers = []
+    if out_md.parent.is_dir():
+        for p in out_md.parent.iterdir():
+            m = run_re.match(p.name)
+            if m and p.is_file():
+                numbers.append(int(m.group(1) or 1))
+    if not numbers:
+        return out_md, 1, []
+    earlier = []
+    for n in sorted(numbers):
+        md = out_md if n == 1 else out_md.with_name(f"{out_md.stem}_{n}{out_md.suffix}")
+        if md.with_suffix(".json").is_file():
+            earlier.append(md.with_suffix(".json"))
+    n = max(numbers) + 1
+    return out_md.with_name(f"{out_md.stem}_{n}{out_md.suffix}"), n, earlier
+
+
+def only_new(results: list[dict], seen: set[str]) -> tuple[list[dict], int]:
+    """The results cut down to the applications no earlier run reported, and
+    how many were left out for having been reported already."""
+    fresh: list[dict] = []
+    repeated = 0
+    for r in results:
+        if r.get("ai") is not None:
+            items = [i for i in r["ai"]["items"] if _item_key(r, i) not in seen]
+            repeated += len(r["ai"]["items"]) - len(items)
+            if items:
+                fresh.append({**r, "ai": {**r["ai"], "items": items}})
+        elif _doc_key_with_emails(r) in seen:
+            repeated += 1
+        else:
+            fresh.append(r)
+    return fresh, repeated
 
 
 class ClaudeExtractor:
@@ -767,19 +889,22 @@ def _ai_markdown(ai: dict, known: dict, model: str) -> str:
         out.append("- **No application items found in the document.**\n")
     for n, item in enumerate(items, 1):
         out.append(f"\n**{n}. {item.get('title') or 'Item'}**\n")
-        for label, key in [("Applicants", "applicants"), ("Owners", "owners"), ("Site", "site_addresses"),
-                           ("Parcels", "parcel_numbers"), ("Case numbers", "case_numbers"),
-                           ("Type", "application_types"), ("Request", "request"), ("Hearing", "hearing_date"),
-                           ("Applicant contacts", "applicant_contacts")]:
+        for label, key in [("Applicants", "applicants"), ("Owners", "owners"), ("Email", "emails"),
+                           ("Site", "site_addresses"), ("Parcels", "parcel_numbers"), ("Case numbers", "case_numbers"),
+                           ("Type", "application_types"), ("Request", "request"), ("Hearing", "hearing_date")]:
             out.append(_line(label, item.get(key)))
+        emails = {e.lower() for e in item.get("emails") or []}
+        out.append(_line("Other contacts", [c for c in item.get("applicant_contacts") or [] if c.lower() not in emails]))
     if known.get("description"):
         out.append(f"\n- **CEQAnet description:** {known['description'][:600]}{'…' if len(known['description']) > 600 else ''}\n")
     return "".join(out)
 
 
-def to_markdown(results: list[dict], heading: str) -> str:
+def to_markdown(results: list[dict], heading: str, left_out: int = 0, since: str = "") -> str:
     models = sorted({r.get("ai_model") for r in results if r.get("ai") is not None})
-    out = [f"# {heading}\n", f"Generated {datetime.now():%Y-%m-%d %H:%M} · {len(results)} document(s). "
+    out = [f"# {heading}\n", f"Generated {datetime.now():%Y-%m-%d %H:%M} · {len(results)} document(s) with an applicant "
+           "email" + (f"; {left_out} other(s) had none and are left out" if left_out else "") + ". "
+           + (f"{since} " if since else "")
            + (f"Items were read by {', '.join(MODEL_NAMES.get(m, m) for m in models)}; confirm them against the "
               "linked PDF before acting on them.\n"
               if models else "Fields are pattern matches: confirm them against the linked PDF.\n")]
@@ -816,12 +941,12 @@ def to_markdown(results: list[dict], heading: str) -> str:
             continue
         out.append(_line("Applicants named", f.get("applicants")))
         out.append(_line("Owners", f.get("owners")))
+        out.append(_line("Applicant email", r.get("emails")))
         out.append(_line("Addresses", f.get("addresses")))
         known_parcels = k.get("parcels") if re.search(r"\d{3}", k.get("parcels") or "") else None  # not "See Below"
         out.append(_line("Parcels", _unique_parcels((f.get("parcels") or []) + ([known_parcels] if known_parcels else []))))
         out.append(_line("Case numbers", f.get("case_numbers")))
         out.append(_line("Request", f.get("requests")))
-        out.append(_line("Emails near an applicant", f.get("emails_near_applicant")))
         out.append(_line("Phones near an applicant", f.get("phones_near_applicant")))
         if f.get("hearing_date_in_text") and f["hearing_date_in_text"] != r["date"]:
             out.append(_line("Hearing or meeting date in the text", f["hearing_date_in_text"]))
@@ -882,35 +1007,60 @@ def main() -> None:
     conn = get_connection()
     store = ExtractionStore(conn, claude.model if claude else "rules", refresh=args.refresh)
     results = []
+    left_out = 0
     try:
         for n, doc in enumerate(docs, 1):
             result, how = store.get(doc, claude)
             f = result["fields"]
+            kept = with_emailed_applicants(result)
             if result.get("ai") is not None:
                 items = result["ai"].get("items") or []
                 usage = result.get("ai_usage")
-                found = (f"{len(items)} item(s), {sum(len(i.get('applicants') or []) for i in items)} applicant(s)"
+                found = (f"{len(items)} item(s), {len(kept['ai']['items']) if kept else 0} with an applicant email"
                          + (f" [{usage['input_tokens']:,} in / {usage['output_tokens']:,} out tokens]" if usage else ""))
             else:
-                found = (f"{len(f.get('applicants', []))} applicant(s), {len(f.get('addresses', []))} address(es), "
-                         f"{len(f.get('case_numbers', []))} case number(s)")
+                found = (f"{len(f.get('applicants', []))} applicant(s), "
+                         + (f"email {', '.join(kept['emails'])}" if kept else "no applicant email"))
             notes = [x for x in result["notes"] if not x.startswith("Extracted earlier")]
             print(f"  [{n}/{len(docs)}] {doc['place']}: {doc['title'][:60]} -> {found}"
                   + (f" ({how})" if how else "") + (f"; {'; '.join(notes)}" if notes else ""), flush=True)
-            results.append(result)
+            if kept:
+                results.append(kept)
+            else:
+                left_out += 1
     finally:
         conn.close()
     c = store.counts
     print(f"{len(docs)} document(s): {c['reused'] + c['unchanged']} already extracted and reused, "
           f"{c['read']} read for the first time, {c['changed']} re-read because they changed", flush=True)
+    print(f"{len(results)} with an applicant email written out; {left_out} left out for having none", flush=True)
     if claude:
         cost = claude.cost()
         print(f"{claude.name} this run: {claude.input_tokens:,} input + {claude.output_tokens:,} output tokens"
               + (f", about ${cost:.4f}" if cost is not None else " (no price on file for this model)"), flush=True)
 
-    out_md = args.out or EXTRACTS_DIR / f"{label}.md"
+    out_md, run, earlier = numbered_run(args.out or EXTRACTS_DIR / f"{label}.md")
+    since = ""
+    if earlier:
+        seen: set[str] = set()
+        for path in earlier:
+            try:
+                for r in json.loads(path.read_text(encoding="utf-8")):
+                    seen.update(finding_keys(r))
+            except (OSError, ValueError, TypeError, KeyError) as e:
+                print(f"couldn't read the earlier run {path.name} ({e}); its findings may show again", flush=True)
+        results, repeated = only_new(results, seen)
+        names = ", ".join(p.with_suffix(".md").name for p in earlier)
+        if not results:
+            print(f"nothing new since the earlier run(s) of these dates ({names}): "
+                  f"all {repeated} application(s) were reported already, so no file was written", flush=True)
+            return
+        print(f"run {run} of these dates: {sum(len(r['ai']['items']) if r.get('ai') else 1 for r in results)} new "
+              f"application(s); {repeated} already in {names} left out", flush=True)
+        heading += f" (run {run}: new since {names})"
+        since = (f"Only applications that weren't in {names}; {repeated} reported there already are left out.")
     out_md.parent.mkdir(parents=True, exist_ok=True)
-    out_md.write_text(to_markdown(results, heading), encoding="utf-8")
+    out_md.write_text(to_markdown(results, heading, left_out, since), encoding="utf-8")
     out_json = out_md.with_suffix(".json")
     out_json.write_text(json.dumps(results, indent=2, default=str), encoding="utf-8")
     print(f"wrote {out_md} and {out_json.name}", flush=True)

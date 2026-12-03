@@ -31,7 +31,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from db import redirect_console_if_headless
 redirect_console_if_headless("webapp.log")
 
-import requests
 from flask import Flask, Response, abort, flash, redirect, render_template, request, session, url_for
 from markupsafe import Markup
 
@@ -39,15 +38,11 @@ import auth
 import invoices as invoicing
 from crawl_sites import BOARD_KEYWORDS
 from db import get_connection
+from pdf_review import applicant_side_emails
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY_PATH = BASE_DIR / "data" / ".flask_secret_key"
 PAGE_SIZE = 50
-
-RETRY_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-}
 
 # Both background scripts this webapp can start/stop, keyed by the name
 # used in URLs (/engine/<name>/start). Each gets its own subprocess slot and
@@ -174,6 +169,16 @@ def logout():
     return redirect(url_for("login"))
 
 
+@app.template_filter("day")
+def _day(value: str | None) -> str:
+    """2026-12-03 as "Thu Dec 3"; anything else as it is."""
+    try:
+        d = date.fromisoformat(value or "")
+    except ValueError:
+        return value or ""
+    return f"{d:%a} {d:%b} {d.day}"
+
+
 def dict_rows(cur) -> list[dict]:
     cols = [c[0] for c in cur.description]
     return [dict(zip(cols, row)) for row in cur.fetchall()]
@@ -193,43 +198,74 @@ def is_engine_running(name: str) -> bool:
     return proc is not None and proc.poll() is None
 
 
+# The crawl's last word on each town, in the order the coverage bar shows
+# them, with the badge class each one wears.
+SITE_STATUSES = [
+    ("ok", "packets found", "ok"),
+    ("no_packets_found", "nothing upcoming", "muted"),
+    ("no_agenda_found", "no agenda page", "dim"),
+    ("blocked", "blocked", "warn"),
+    ("error", "error", "err"),
+    ("unchecked", "not crawled yet", "idle"),
+]
+NEXT_MEETINGS_SHOWN = 10
+
+
 @app.route("/")
 def dashboard():
     conn = get_connection()
     cur = conn.cursor()
+    today = date.today().isoformat()
 
-    cur.execute("SELECT site_status, COUNT(*) FROM municipalities GROUP BY site_status ORDER BY 2 DESC")
-    site_status_counts = cur.fetchall()
+    counts = dict(cur.execute("SELECT site_status, COUNT(*) FROM municipalities GROUP BY site_status").fetchall())
+    excluded = counts.pop("excluded", 0)
+    towns = sum(counts.values())
+    coverage = [
+        {"key": key, "label": label, "tone": tone, "n": counts.get(key, 0),
+         "pct": 100 * counts.get(key, 0) / towns if towns else 0}
+        for key, label, tone in SITE_STATUSES
+    ]
+    other = towns - sum(c["n"] for c in coverage)
+    if other:
+        coverage.append({"key": "other", "label": "other", "tone": "muted", "n": other, "pct": 100 * other / towns})
 
-    cur.execute("SELECT COUNT(*) FROM packets")
-    total_packets = cur.fetchone()[0]
-    cur.execute("SELECT COUNT(*) FROM packets WHERE is_upcoming = 1")
-    upcoming_packets = cur.fetchone()[0]
-    cur.execute("SELECT COUNT(*) FROM packets WHERE is_upcoming IS NULL")
-    unknown_date_packets = cur.fetchone()[0]
-    cur.execute("SELECT COUNT(*) FROM packets WHERE reviewed = 1")
-    reviewed_packets = cur.fetchone()[0]
-    cur.execute("SELECT COUNT(*) FROM packets WHERE priority = 1")
-    priority_packets = cur.fetchone()[0]
+    up = cur.execute(
+        """
+        SELECT COUNT(*), COALESCE(SUM(priority = 1), 0), COALESCE(SUM(review_method = 'scanned'), 0),
+               COUNT(DISTINCT municipality_id), MIN(meeting_date), MAX(meeting_date)
+        FROM packets WHERE is_upcoming = 1
+        """
+    ).fetchone()
+    upcoming = {"n": up[0], "named": up[1], "scanned": up[2], "towns": up[3], "first": up[4], "last": up[5]}
+    unknown_date = cur.execute("SELECT COUNT(*) FROM packets WHERE is_upcoming IS NULL").fetchone()[0]
+
+    # Same window extract_details.ceqa_documents reads: a hearing still
+    # ahead, or no hearing yet and comments still open.
+    leads = cur.execute(
+        """
+        SELECT hearing_date, applicant_email FROM ceqa_filings
+        WHERE is_lead = 1 AND (hearing_date >= ? OR (hearing_date IS NULL AND review_ends >= ?))
+        """,
+        (today, today),
+    ).fetchall()
+    ceqa = {
+        "n": len(leads),
+        "hearing": sum(1 for h, _e in leads if h),
+        "emailed": sum(1 for _h, e in leads if applicant_side_emails([e or ""])),
+    }
 
     cur.execute(
         """
-        SELECT state,
-               COUNT(*) AS total,
-               SUM(CASE WHEN site_status = 'ok' THEN 1 ELSE 0 END) AS ok,
-               SUM(CASE WHEN site_status = 'no_packets_found' THEN 1 ELSE 0 END) AS no_packets_found,
-               SUM(CASE WHEN site_status = 'no_agenda_found' THEN 1 ELSE 0 END) AS no_agenda_found,
-               SUM(CASE WHEN site_status = 'blocked' THEN 1 ELSE 0 END) AS blocked,
-               SUM(CASE WHEN site_status = 'error' THEN 1 ELSE 0 END) AS error,
-               SUM(CASE WHEN site_status = 'excluded' THEN 1 ELSE 0 END) AS excluded,
-               SUM(CASE WHEN site_status = 'unchecked' THEN 1 ELSE 0 END) AS unchecked
-        FROM municipalities GROUP BY state ORDER BY total DESC
-        """
+        SELECT p.id, p.url, p.title, p.meeting_date, p.board_type, p.priority, p.review_method,
+               p.applicant_snippet, m.id AS muni_id, m.name, m.state
+        FROM packets p JOIN municipalities m ON m.id = p.municipality_id
+        WHERE p.is_upcoming = 1 AND p.reviewed = 0
+        ORDER BY p.meeting_date, p.priority DESC, m.name
+        LIMIT ?
+        """,
+        (NEXT_MEETINGS_SHOWN,),
     )
-    state_table = dict_rows(cur)
-
-    cur.execute("SELECT * FROM blocked_sources ORDER BY state, category")
-    blocked_sources = dict_rows(cur)
+    next_packets = dict_rows(cur)
     conn.close()
 
     engines = {}
@@ -249,19 +285,18 @@ def dashboard():
 
     return render_template(
         "dashboard.html",
-        site_status_counts=site_status_counts,
-        total_packets=total_packets,
-        upcoming_packets=upcoming_packets,
-        unknown_date_packets=unknown_date_packets,
-        reviewed_packets=reviewed_packets,
-        priority_packets=priority_packets,
-        state_table=state_table,
+        today=today,
+        towns=towns,
+        excluded=excluded,
+        coverage=coverage,
+        upcoming=upcoming,
+        unknown_date=unknown_date,
+        ceqa=ceqa,
+        next_packets=next_packets,
         all_states=get_all_states(),
-        all_board_types=BOARD_KEYWORDS,
         engines=engines,
-        blocked_sources=blocked_sources,
         extract_files=list_extract_files(),
-        extract_default_from=date.today().isoformat(),
+        extract_default_from=today,
         extract_default_to=(date.today() + timedelta(days=EXTRACT_DEFAULT_DAYS)).isoformat(),
         extract_model=os.environ.get("EXTRACT_MODEL") or "claude-haiku-5-5",
         extract_effort=os.environ.get("EXTRACT_EFFORT") or "low",
@@ -269,20 +304,41 @@ def dashboard():
     )
 
 
+# 2026-12-02_to_2026-12-17_2.md: the dates a run covered, then its number
+# when it's a re-run of the same dates (see extract_details.numbered_run).
+EXTRACT_NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:_to_(\d{4}-\d{2}-\d{2}))?(?:_(\d+))?(?:_(.+))?$")
+
+
+def _extract_documents(json_path: Path) -> int | None:
+    """How many documents a run wrote out, from its JSON twin."""
+    try:
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return len(data) if isinstance(data, list) else None
+
+
 def list_extract_files(limit: int = 12) -> list[dict]:
     """The newest extract files, each Markdown with its JSON twin."""
     if not EXTRACTS_DIR.is_dir():
         return []
     mds = sorted((p for p in EXTRACTS_DIR.glob("*.md") if p.is_file()), key=lambda p: p.stat().st_mtime, reverse=True)
-    return [
-        {
+    files = []
+    for p in mds[:limit]:
+        twin = p.with_suffix(".json")
+        m = EXTRACT_NAME_RE.match(p.stem)
+        files.append({
             "name": p.name,
-            "json": p.with_suffix(".json").name if p.with_suffix(".json").is_file() else None,
-            "modified": datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
+            "json": twin.name if twin.is_file() else None,
+            "date_from": m.group(1) if m else "",
+            "date_to": (m.group(2) or m.group(1)) if m else "",
+            "run": int(m.group(3)) if m and m.group(3) else 1,
+            "tag": m.group(4) if m else p.stem,
+            "documents": _extract_documents(twin) if twin.is_file() else None,
+            "modified": datetime.fromtimestamp(p.stat().st_mtime).strftime("%b %d, %H:%M"),
             "kb": max(1, p.stat().st_size // 1024),
-        }
-        for p in mds[:limit]
-    ]
+        })
+    return files
 
 
 def _extract_path(filename: str) -> Path:
@@ -370,16 +426,6 @@ def extract_file(filename: str):
     )
 
 
-def _describe_interval(seconds: float) -> str:
-    """'once a day', 'every 6 h', 'every 90 s' for the running-crawl label."""
-    if seconds == 86400:
-        return "once a day"
-    for unit, size in (("d", 86400), ("h", 3600), ("min", 60)):
-        if seconds >= size and seconds % size == 0:
-            return f"every {seconds / size:g} {unit}"
-    return f"every {seconds:g} s"
-
-
 @app.route("/engine/<name>/start", methods=["POST"])
 def engine_start(name: str):
     if name not in ENGINES:
@@ -396,9 +442,11 @@ def engine_start(name: str):
     if name == "crawl":
         state = request.form.get("state", "").strip()
         limit = request.form.get("limit", "").strip()
-        recheck = request.form.get("recheck") == "1"
-        forever = request.form.get("forever") == "1"
-        interval = request.form.get("interval", "").strip()
+        # The dashboard sends one "mode"; the checkboxes are still read for
+        # any bookmarked form that posts them.
+        mode = request.form.get("mode", "")
+        recheck = mode == "recheck" or request.form.get("recheck") == "1"
+        forever = mode == "forever" or request.form.get("forever") == "1"
         if not state or state == "California":
             desc_parts.append("CEQAnet first")
         if state:
@@ -407,22 +455,13 @@ def engine_start(name: str):
         if limit:
             args += ["--limit", limit]
             desc_parts.append(f"limit {limit}")
-        if recheck:
+        if forever:
+            # Every pass goes through every town, so re-check is implied.
+            args += ["--forever"]
+            desc_parts.append("loop forever, every town each pass")
+        elif recheck:
             args += ["--recheck"]
             desc_parts.append("recheck")
-        if forever:
-            args += ["--forever"]
-            desc_parts.append("loop forever")
-            try:
-                seconds = float(interval) if interval else 86400.0
-            except ValueError:
-                flash("The crawl interval must be a number of seconds.")
-                return redirect(url_for("dashboard"))
-            if seconds < 60:
-                flash("The crawl interval must be at least 60 seconds.")
-                return redirect(url_for("dashboard"))
-            args += ["--interval", f"{seconds:g}"]
-            desc_parts.append(_describe_interval(seconds))
     elif name == "extract":
         try:
             start = date.fromisoformat(request.form.get("date_from", "").strip())
@@ -447,7 +486,11 @@ def engine_start(name: str):
     log_path = ENGINES[name]["log"]
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_file = open(log_path, "w", encoding="utf-8")
-    proc = subprocess.Popen(args, stdout=log_file, stderr=subprocess.STDOUT, cwd=str(BASE_DIR))
+    # Unbuffered, so the log shows each line as it's printed: with stdout
+    # going to a file, Python otherwise holds output back in 8 KB blocks
+    # and the crawl's per-town progress didn't show for hours.
+    proc = subprocess.Popen(args, stdout=log_file, stderr=subprocess.STDOUT, cwd=str(BASE_DIR),
+                            env={**os.environ, "PYTHONUNBUFFERED": "1"})
     desc = ", ".join(desc_parts) or "default options"
     _engine_state[name] = {"proc": proc, "desc": desc}
     flash(f"Started {ENGINES[name]['label']} ({desc}).")
@@ -464,39 +507,6 @@ def engine_stop(name: str):
         flash(f"{ENGINES[name]['label']} stopped.")
     else:
         flash(f"{ENGINES[name]['label']} was not running.")
-    return redirect(url_for("dashboard"))
-
-
-@app.route("/blocked-sources/<int:source_id>/retry", methods=["POST"])
-def retry_blocked_source(source_id: int):
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("SELECT url FROM blocked_sources WHERE id = ?", (source_id,))
-    row = cur.fetchone()
-    if not row:
-        conn.close()
-        flash("Source not found.")
-        return redirect(url_for("dashboard"))
-    url = row[0]
-
-    try:
-        resp = requests.get(url, headers=RETRY_HEADERS, timeout=15)
-        if resp.status_code == 200 and len(resp.text) > 500:
-            status = f"200 OK, {len(resp.text)} bytes — worth re-checking the parser by hand"
-        elif resp.status_code in (403, 429):
-            status = f"still blocked (HTTP {resp.status_code})"
-        else:
-            status = f"HTTP {resp.status_code}"
-    except requests.RequestException as e:
-        status = f"still unreachable ({type(e).__name__})"
-
-    cur.execute(
-        "UPDATE blocked_sources SET last_status = ?, last_checked_at = datetime('now') WHERE id = ?",
-        (status, source_id),
-    )
-    conn.commit()
-    conn.close()
-    flash(f"Retried {url} — {status}")
     return redirect(url_for("dashboard"))
 
 

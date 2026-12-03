@@ -104,7 +104,15 @@ municipal sites.
    reuses it for free: a CEQAnet attachment never changes, and a town's
    packet is re-read only if the server reports a different file or its
    bytes differ (an amended agenda). `--refresh`, or "re-read already
-   extracted" on the dashboard, reads everything again. Either way,
+   extracted" on the dashboard, reads everything again. Only applications
+   with an applicant-side email (the applicant's, the owner's, or their
+   agent's, attorney's, engineer's or contractor's, never a `.gov`/`xx.us`
+   one) are written out; a CEQAnet filing's register email counts. A
+   document whose text holds no such email isn't sent to Claude at all
+   (a scanned one still is). Running the same dates again never
+   overwrites: it writes `<dates>_2.md` (then `_3`, ...) with only the
+   applications no earlier run of those dates reported, and no file when
+   nothing is new. Either way,
    confirm against the linked PDF; the extracts name applicants, so
    `data/extracts/` isn't committed.
 6. **`src/export_seed_db.py`** — exports the static, safe-to-ship tables
@@ -161,10 +169,11 @@ one, delete the row directly (`DELETE FROM auth_totp` in `data/muni.db`),
 which the dashboard has no button for on purpose (this is a security reset,
 not a routine action).
 
-From the dashboard you can start/stop the crawl and the PDF extraction
-(with live log tails), open the extraction results, browse/filter
-municipalities and packets, retry blocked state-directory sources, and
-manage the invoice generator.
+The dashboard shows what's coming up (upcoming packets, the ones naming an
+applicant, open CEQA leads, the next meetings) and where the crawl stands,
+lets you start/stop the crawl and the PDF extraction (with live log
+tails) and open the extraction results. The other pages browse/filter
+municipalities and packets and manage the invoice generator.
 
 ### Running on Windows via Task Scheduler
 

@@ -125,9 +125,8 @@ function Invoke-ForComponent([string]$component, [string]$action, [bool]$boot) {
             if ($boot) {
                 # -Boot: persistent forever-loop instead of a nightly batch
                 # job - see crawl_sites.py's --forever (loops crawl passes
-                # until stopped, sleeping --interval seconds between them;
-                # the first pass covers 'unchecked' municipalities and every
-                # later pass re-crawls all of them).
+                # until stopped, pausing --interval seconds (60 by default)
+                # between them; every pass re-crawls all municipalities).
                 $description = "Muni Packet Crawler - crawls municipal sites for meeting packets (runs forever, restarts at boot)"
                 $scriptArgs  = "`"$(Join-Path $ProjectDir 'src\crawl_sites.py')`" --forever"
                 $persistent  = $true

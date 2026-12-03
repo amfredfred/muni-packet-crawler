@@ -147,14 +147,45 @@ def document_text(content: bytes) -> str:
 # "at the request of"), as hearing notices often name it without the word
 # "applicant". The crawler keeps a packet only when its text has one; an
 # agenda without any is a meeting with nothing for anyone to follow up on.
+#
+# The last alternative is someone asking for a specific kind of approval,
+# the way short agendas and notices list a case with no label at all:
+# "5 Fremont Avenue Karl Kremling seeks relief from SZO 3.1.7.b ... which
+# requires a Variance" (Somerville, MA), "1. Jacob Deason 258 Depot Circle
+# Requesting a rezone to OI to CC" (Milledgeville, GA). It needs the kind of
+# approval named within the same sentence, so "requests approval of the
+# minutes" or "Mayor Wilson requesting ordainment of an amendment" don't
+# count. The word after the verb must be lowercase, as in a sentence: a
+# town's website menu reads "How Do I? Apply For Bid Opportunities
+# Building & Zoning Permits Business Licenses" (Camp Verde, AZ, served in
+# place of a missing agenda PDF), and that isn't anyone applying.
 APPLICANT_MENTION_RE = re.compile(
     r"\b(?:applicants?|property\s+owners?|owners?\s+of\s+record|petitioners?|appellants?|licensees?"
     r"|doing\s+business\s+as|d/b/a)\b|\bowners?\s*(?:/\s*applicants?)?\s*[:\-]"
     r"|\bapplications?\s+(?:for|of|by|from|submitted)\b|\bpetitions?\s+(?:of|by|from|for)\b"
-    r"|\brequest(?:ed)?\s+(?:of|by)\b|\bappeals?\s+(?:of|by|from)\b",
+    r"|\brequest(?:ed)?\s+(?:of|by)\b|\bappeals?\s+(?:of|by|from)\b"
+    r"|\b(?:seek(?:s|ing)?|request(?:s|ing|ed)?|appl(?:y|ies|ying)\s+for)\s+(?=(?-i:[a-z]))[^.;:?]{0,120}?"
+    r"\b(?:variances?|relief|special\s+(?:permits?|exceptions?|uses?)|conditional\s+uses?|use\s+permits?"
+    r"|zoning\s+permits?|site\s+plans?|subdivisions?|plats?|re-?zon(?:e|es|ing)|zone\s+changes?"
+    r"|(?:zoning\s+)?map\s+amendments?|lot\s+(?:splits?|line\s+adjustments?)|licen[cs]es?)\b",
     re.I,
 )
 MENTION_CONTEXT_CHARS = (80, 160)
+
+# A public body's email: planningdepartment@milpitas.gov, etolle@co.slo.ca.us,
+# someone@cityofx.org. Not an applicant's contact.
+GOVERNMENT_CONTACT_RE = re.compile(r"@[\w.\-]*(?:\.gov\b|\.(?:ca|[a-z]{2})\.us\b|cityof|townof|countyof|\.mil\b)", re.I)
+ANY_EMAIL_RE = re.compile(r"[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)*\.[A-Za-z]{2,}")
+
+
+def applicant_side_emails(values) -> list[str]:
+    """The email addresses in values that aren't a public body's."""
+    found: list[str] = []
+    for value in values or []:
+        for email in ANY_EMAIL_RE.findall(value or ""):
+            if not GOVERNMENT_CONTACT_RE.search(email) and email.lower() not in {f.lower() for f in found}:
+                found.append(email)
+    return found
 
 
 def applicant_mention(text: str) -> str | None:

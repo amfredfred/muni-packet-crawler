@@ -746,12 +746,19 @@ def is_same_site_document(url: str, source_site: str) -> bool:
     return not NOT_A_MEETING_DOC_RE.search(normalize_title(file_name))
 
 
+SCANNED_NOTE = "Scanned PDF: no text to check for an applicant; the extraction reads its pages"
+
+
 def keep_applicant_packets(packets: list[dict]) -> list[dict]:
     """Opens each upcoming packet once and keeps it only when its text
     mentions an applicant or owner (see pdf_review.applicant_mention): an
     agenda that names nobody behind an application has nothing to follow
     up on. Past and undated packets are never saved, so they're never
-    opened. A scanned PDF has no text to read and isn't kept either.
+    opened. A scanned PDF has no text to check, so it's kept marked
+    review_method "scanned": it's still an upcoming document of one of our
+    boards (Saint Clair, MI and Maumelle, AR post their agendas as scans),
+    and the extraction sends it to Claude, which reads the pages and keeps
+    it only if an applicant there has an email.
 
     The same download gives the review result (review_method, the labeled
     "Applicant: ..." lines as applicant_snippet, priority), so the review
@@ -773,6 +780,11 @@ def keep_applicant_packets(packets: list[dict]) -> list[dict]:
         if content is None:
             continue
         text = document_text(content)
+        if not text.strip():
+            if content.lstrip().startswith(b"%PDF-"):
+                p.update(applicant_snippet=SCANNED_NOTE, priority=0, review_method="scanned")
+                kept.append(p)
+            continue
         mention = applicant_mention(text)
         if not mention:
             continue
@@ -1084,17 +1096,14 @@ def main() -> None:
     parser.add_argument(
         "--forever",
         action="store_true",
-        help="Keep crawling in a loop until manually stopped (Ctrl+C). Each pass "
-        "after the first behaves like --recheck, since 'unchecked' rows would "
-        "otherwise run out after the first pass.",
+        help="Crawl every town, then start over, until stopped (Ctrl+C): each pass "
+        "goes through the whole list, as with --recheck.",
     )
-    # A day: towns post agendas about a week ahead, so a daily pass misses
-    # nothing, while back-to-back passes re-crawl 931 sites for no gain.
     parser.add_argument(
         "--interval",
         type=float,
-        default=86400.0,
-        help="Seconds to sleep between passes when --forever is set (default 86400, once a day)",
+        default=60.0,
+        help="Seconds to pause between passes when --forever is set (default 60)",
     )
     args = parser.parse_args()
 
@@ -1104,19 +1113,18 @@ def main() -> None:
             run_once(conn, args)
             return
 
+        # Every pass covers the whole list. Limiting the first to towns
+        # never checked meant a restart found nothing to do and slept.
+        args.recheck = True
         pass_num = 0
         while True:
             pass_num += 1
-            print(f"=== pass {pass_num} ===")
-            # after the first pass, unchecked rows are exhausted — force
-            # re-crawling so subsequent passes keep doing real work.
-            if pass_num > 1:
-                args.recheck = True
+            print(f"=== pass {pass_num} ===", flush=True)
             try:
                 run_once(conn, args)
             except Exception as e:
                 print(f"pass {pass_num} failed: {e}")
-            print(f"sleeping {args.interval}s before next pass (Ctrl+C to stop)...")
+            print(f"pass {pass_num} finished; next pass in {args.interval:g}s (Ctrl+C to stop)", flush=True)
             try:
                 time.sleep(args.interval)
             except KeyboardInterrupt:
