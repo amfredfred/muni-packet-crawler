@@ -53,6 +53,8 @@
       <td>
         {% if p.priority %}
           <span class="badge ok" title="{{ p.applicant_snippet or '' }}">priority</span>
+        {% elif p.review_method == 'scanned' %}
+          <span class="badge muted" title="{{ p.applicant_snippet or '' }}">scanned, not checked</span>
         {% else %}
           <span class="muted">—</span>
         {% endif %}

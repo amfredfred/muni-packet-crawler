@@ -2,202 +2,227 @@
 {% block title %}Dashboard — Muni Packet Crawler{% endblock %}
 {% block content %}
 
+<header class="page-head">
+  <div>
+    <h1>Dashboard</h1>
+    <p class="muted">Upcoming hearings that name an applicant, from {{ towns }} towns and CEQAnet · {{ today|day }}</p>
+  </div>
+  <div class="engine-pills">
+    {% for key, e in engines.items() %}
+    <span class="pill {{ 'on' if e.running }}" title="{{ e.desc if e.running else 'not running' }}">
+      <span class="dot"></span>{{ 'Crawl' if key == 'crawl' else 'Extraction' }} {{ 'running' if e.running else 'stopped' }}
+    </span>
+    {% endfor %}
+  </div>
+</header>
+
+<section class="kpis">
+  <a class="kpi" href="{{ url_for('packets', which='upcoming', within_days=0) }}">
+    <div class="kpi-label">Upcoming packets</div>
+    <div class="kpi-value">{{ upcoming.n }}</div>
+    <div class="kpi-sub">
+      {% if upcoming.n %}{{ upcoming.towns }} town{{ 's' if upcoming.towns != 1 }} · {{ upcoming.first|day }}{% if upcoming.last != upcoming.first %} – {{ upcoming.last|day }}{% endif %}{% else %}none saved yet{% endif %}
+    </div>
+  </a>
+  <a class="kpi" href="{{ url_for('packets', which='upcoming', within_days=0, priority_only=1) }}">
+    <div class="kpi-label">Applicant named</div>
+    <div class="kpi-value">{{ upcoming.named }}</div>
+    <div class="kpi-sub">labelled "Applicant:" or "Owner:" in the packet</div>
+  </a>
+  <div class="kpi">
+    <div class="kpi-label">Open CEQA leads</div>
+    <div class="kpi-value">{{ ceqa.n }}</div>
+    <div class="kpi-sub">{{ ceqa.emailed }} with an applicant email · {{ ceqa.hearing }} with a hearing set</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">Scanned packets</div>
+    <div class="kpi-value">{{ upcoming.scanned }}</div>
+    <div class="kpi-sub">no text layer; the extraction reads their pages</div>
+  </div>
+</section>
+
+<section class="card coverage">
+  <div class="card-head">
+    <h2>Crawl coverage</h2>
+    <span class="muted small">{{ towns }} towns{% if excluded %} · {{ excluded }} excluded{% endif %}{% if unknown_date %} · {{ unknown_date }} packet{{ 's' if unknown_date != 1 }} with no date{% endif %}</span>
+  </div>
+  <div class="segbar" role="img" aria-label="{% for c in coverage if c.n %}{{ c.label }} {{ c.n }}{{ ', ' if not loop.last }}{% endfor %}">
+    {% for c in coverage if c.n %}
+    <a class="seg tone-{{ c.tone }}" style="flex-grow: {{ c.pct }}" href="{{ url_for('municipalities', status=c.key) }}" title="{{ c.label }}: {{ c.n }} ({{ '%.0f'|format(c.pct) }}%)"></a>
+    {% endfor %}
+  </div>
+  <ul class="legend">
+    {% for c in coverage if c.n %}
+    <li><a href="{{ url_for('municipalities', status=c.key) }}"><span class="swatch tone-{{ c.tone }}"></span>{{ c.label }} <strong>{{ c.n }}</strong></a></li>
+    {% endfor %}
+  </ul>
+</section>
+
 <div class="grid">
 
-<div class="col">
-
-<div class="card">
-  <h2 style="margin-top:0">{{ engines.crawl.label }}</h2>
-  <p>
-    Status:
-    {% if engines.crawl.running %}
-      <span class="badge ok">running</span> (PID {{ engines.crawl.pid }}{% if engines.crawl.desc %}, {{ engines.crawl.desc }}{% endif %})
-    {% else %}
-      <span class="badge muted">stopped</span>
-    {% endif %}
-  </p>
+<section class="card engine">
+  <div class="card-head">
+    <h2>{{ engines.crawl.label }}</h2>
+    {% if engines.crawl.running %}<span class="badge ok">running</span>{% else %}<span class="badge muted">stopped</span>{% endif %}
+  </div>
+  <p class="card-sub">Finds each town's upcoming board packets that mention an applicant. Every pass starts with CEQAnet.</p>
 
   {% if engines.crawl.running %}
-  <form method="post" action="{{ url_for('engine_stop', name='crawl') }}" class="filters">
-    <span class="muted" style="font-size:13px">Running with: {{ engines.crawl.desc or 'default options' }}</span>
-    <button type="submit" class="danger">Stop crawl</button>
-  </form>
+  <div class="run-row">
+    <div class="small"><span class="muted">Running with</span> {{ engines.crawl.desc or 'default options' }} <span class="muted">· PID {{ engines.crawl.pid }}</span></div>
+    <form method="post" action="{{ url_for('engine_stop', name='crawl') }}">
+      <button type="submit" class="danger">Stop crawl</button>
+    </form>
+  </div>
   {% else %}
-  <form method="post" action="{{ url_for('engine_start', name='crawl') }}" class="filters">
-    <select name="state">
-      <option value="">All states</option>
-      {% for s in all_states %}<option value="{{ s }}">{{ s }}</option>{% endfor %}
-    </select>
-    <input type="number" name="limit" placeholder="limit (optional)" style="width:140px">
-    <label class="muted" style="font-size:13px"><input type="checkbox" name="recheck" value="1"> re-check already-crawled</label>
-    <label class="muted" style="font-size:13px"><input type="checkbox" name="forever" value="1" onchange="document.getElementById('crawl-interval').disabled = !this.checked"> loop forever</label>
-    <label class="muted" style="font-size:13px">every <input type="number" id="crawl-interval" name="interval" value="86400" min="60" step="60" style="width:100px" disabled> sec (86400 = once a day)</label>
-    <button type="submit">Start crawl</button>
+  <form method="post" action="{{ url_for('engine_start', name='crawl') }}" class="form-grid">
+    <label class="field">State
+      <select name="state">
+        <option value="">All states</option>
+        {% for s in all_states %}<option value="{{ s }}">{{ s }}</option>{% endfor %}
+      </select>
+    </label>
+    <label class="field">Towns per pass
+      <input type="number" name="limit" min="1" placeholder="all">
+    </label>
+    <fieldset class="field span-2 choices">
+      <legend>Mode</legend>
+      <label class="choice"><input type="radio" name="mode" value="forever" checked>
+        <span><strong>Loop forever</strong><span class="muted">every town, then start over a minute later</span></span></label>
+      <label class="choice"><input type="radio" name="mode" value="recheck">
+        <span><strong>One pass, every town</strong><span class="muted">re-crawls towns checked before</span></span></label>
+      <label class="choice"><input type="radio" name="mode" value="new">
+        <span><strong>One pass, new towns only</strong><span class="muted">towns never crawled; CEQAnet only once all are</span></span></label>
+    </fieldset>
+    <div class="span-2 actions"><button type="submit">Start crawl</button></div>
   </form>
-  <p class="muted" style="font-size:12px; margin-top:6px">Every pass starts with CEQAnet (California filings: adds new upcoming leads and closes finished ones), then crawls the towns. CEQAnet is skipped only when you pick a single state other than California. Leave "re-check" unchecked to crawl only towns never checked before; once every town has been crawled, that pass does CEQAnet and nothing else. "Loop forever" repeats the pass on the interval (once a day by default) until you click Stop, and from the second pass on it re-checks every town.</p>
-  {% endif %}
-  {% if engines.crawl.log_tail %}
-  <details style="margin-top:10px" {{ 'open' if engines.crawl.running }}>
-    <summary class="muted">log tail</summary>
-    <pre style="max-height:260px; overflow:auto; background:#0f1216; padding:10px; border-radius:6px; font-size:12px">{{ engines.crawl.log_tail }}</pre>
+  <details class="note">
+    <summary>How the crawl works</summary>
+    <p>Each pass first reads CEQAnet (California filings: adds new upcoming leads and closes finished ones), then the towns. CEQAnet is skipped only when you pick a single state other than California. A packet is kept when its meeting is still ahead and its text mentions an applicant or owner; a scanned PDF with no text is kept for the extraction to read. Agendas go up about a week before a meeting, which is why the loop never waits a day.</p>
   </details>
   {% endif %}
-</div>
 
-<div class="card">
-  <h2 style="margin-top:0">{{ engines.extract.label }}</h2>
-  <p class="muted" style="font-size:13px; margin-top:-6px">Reads the PDFs of town packets meeting on these dates and of upcoming CEQA leads with a hearing (or comment close) on them, and writes each one's applicants, site, parcels, case numbers and request to a Markdown file and a JSON file.</p>
-  <p style="font-size:13px">
-    Status:
-    {% if engines.extract.running %}
-      <span class="badge ok">running</span> (PID {{ engines.extract.pid }}{% if engines.extract.desc %}, {{ engines.extract.desc }}{% endif %})
-    {% else %}
-      <span class="badge muted">stopped</span>
-    {% endif %}
-    · Model: <code>{{ extract_model }}</code>, effort {{ extract_effort }}
-    · API key: {% if extract_has_key %}<span class="badge ok">set</span>{% else %}<span class="badge warn">not set: pattern rules will run</span>{% endif %}
-  </p>
+  {% if engines.crawl.log_tail %}
+  <details class="log" {{ 'open' if engines.crawl.running }}>
+    <summary>Log</summary>
+    <pre>{{ engines.crawl.log_tail }}</pre>
+  </details>
+  {% endif %}
+</section>
+
+<section class="card engine">
+  <div class="card-head">
+    <h2>{{ engines.extract.label }}</h2>
+    {% if engines.extract.running %}<span class="badge ok">running</span>{% else %}<span class="badge muted">stopped</span>{% endif %}
+  </div>
+  <p class="card-sub">Reads the packets and CEQA leads meeting on these dates and writes out each applicant that has an email.</p>
+  <div class="meta small">
+    <span><span class="muted">Model</span> <code>{{ extract_model }}</code></span>
+    <span><span class="muted">Effort</span> {{ extract_effort }}</span>
+    <span><span class="muted">API key</span> {% if extract_has_key %}<span class="badge ok">set</span>{% else %}<span class="badge warn">not set: pattern rules will run</span>{% endif %}</span>
+  </div>
 
   {% if engines.extract.running %}
-  <form method="post" action="{{ url_for('engine_stop', name='extract') }}" class="filters">
-    <span class="muted" style="font-size:13px">Running with: {{ engines.extract.desc }}</span>
-    <button type="submit" class="danger">Stop extraction</button>
-  </form>
+  <div class="run-row">
+    <div class="small"><span class="muted">Running with</span> {{ engines.extract.desc }} <span class="muted">· PID {{ engines.extract.pid }}</span></div>
+    <form method="post" action="{{ url_for('engine_stop', name='extract') }}">
+      <button type="submit" class="danger">Stop extraction</button>
+    </form>
+  </div>
   {% else %}
-  <form method="post" action="{{ url_for('engine_start', name='extract') }}" class="filters">
-    <label class="muted" style="font-size:13px">From <input type="date" name="date_from" value="{{ extract_default_from }}" required></label>
-    <label class="muted" style="font-size:13px">To <input type="date" name="date_to" value="{{ extract_default_to }}"></label>
-    <select name="source">
-      <option value="all">Town packets + CEQA</option>
-      <option value="packets">Town packets only</option>
-      <option value="ceqa">CEQA only</option>
-    </select>
-    <select name="engine">
-      <option value="claude">Claude ({{ extract_model }})</option>
-      <option value="rules">Pattern rules (no API cost)</option>
-    </select>
-    <label class="muted" style="font-size:13px"><input type="checkbox" name="refresh" value="1"> re-read already extracted</label>
-    <button type="submit">Start extraction</button>
+  <form method="post" action="{{ url_for('engine_start', name='extract') }}" class="form-grid">
+    <label class="field">From
+      <input type="date" name="date_from" value="{{ extract_default_from }}" required>
+    </label>
+    <label class="field">To
+      <input type="date" name="date_to" value="{{ extract_default_to }}">
+    </label>
+    <label class="field">Read
+      <select name="source">
+        <option value="all">Town packets + CEQA</option>
+        <option value="packets">Town packets only</option>
+        <option value="ceqa">CEQA only</option>
+      </select>
+    </label>
+    <label class="field">With
+      <select name="engine">
+        <option value="claude">Claude ({{ extract_model }})</option>
+        <option value="rules">Pattern rules (no API cost)</option>
+      </select>
+    </label>
+    <label class="check span-2"><input type="checkbox" name="refresh" value="1"> Re-read documents already extracted</label>
+    <div class="span-2 actions"><button type="submit">Start extraction</button></div>
   </form>
-  <p class="muted" style="font-size:12px; margin-top:6px">A document already extracted is reused at no cost unless the town has replaced it; tick "re-read" to read everything again. Claude costs about a third of a cent per new document with Haiku; the log's last lines give the exact tokens and cost. The model and key come from <code>.env</code>.</p>
-  {% endif %}
-  {% if engines.extract.log_tail %}
-  <details style="margin-top:10px" {{ 'open' if engines.extract.running }}>
-    <summary class="muted">log tail</summary>
-    <pre style="max-height:260px; overflow:auto; background:#0f1216; padding:10px; border-radius:6px; font-size:12px">{{ engines.extract.log_tail }}</pre>
+  <details class="note">
+    <summary>What gets written</summary>
+    <p>Only applicants with an applicant-side email (not a government address) are written out. Running the same dates again saves a new file ending in _2, _3, … with only the applications no earlier run of those dates had; when there's nothing new, no file is written. A document already extracted is reused at no cost unless the town has replaced it; tick "Re-read" to read everything again. Claude costs about a third of a cent per new document with Haiku; the log's last lines give the exact tokens and cost. The model and key come from <code>.env</code>.</p>
   </details>
   {% endif %}
 
+  {% if engines.extract.log_tail %}
+  <details class="log" {{ 'open' if engines.extract.running }}>
+    <summary>Log</summary>
+    <pre>{{ engines.extract.log_tail }}</pre>
+  </details>
+  {% endif %}
+</section>
+
+</div>
+
+<div class="grid wide-left">
+
+<section class="card">
+  <div class="card-head">
+    <h2>Next meetings</h2>
+    <a class="small" href="{{ url_for('packets', which='upcoming', within_days=0) }}">All upcoming packets →</a>
+  </div>
+  {% if next_packets %}
+  <table class="compact">
+    <tr><th>Date</th><th>Town</th><th>Packet</th><th></th></tr>
+    {% for p in next_packets %}
+    <tr>
+      <td class="nowrap">{{ p.meeting_date|day }}</td>
+      <td class="nowrap"><a href="{{ url_for('municipality_detail', muni_id=p.muni_id) }}">{{ p.name }}</a><div class="muted small">{{ p.state }}</div></td>
+      <td class="clip"><a href="{{ p.url }}" target="_blank" rel="noopener" title="{{ p.title }}">{{ p.title or p.url }}</a><div class="muted small">{{ p.board_type or 'board' }}</div></td>
+      <td class="nowrap" title="{{ p.applicant_snippet or '' }}">
+        {% if p.priority %}<span class="badge ok">applicant named</span>
+        {% elif p.review_method == 'scanned' %}<span class="badge muted">scanned</span>
+        {% else %}<span class="badge muted">mention</span>{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p class="empty">No upcoming packets saved. Start the crawl to look for them.</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <div class="card-head">
+    <h2>Extraction results</h2>
+    <span class="muted small">newest first</span>
+  </div>
   {% if extract_files %}
-  <h3 style="font-size:13px; margin:14px 0 6px">Results</h3>
-  <table>
-    <tr><th>File</th><th>Written</th><th>Size</th><th></th></tr>
+  <table class="compact">
+    <tr><th>Dates</th><th>Run</th><th>Docs</th><th>Written</th><th></th></tr>
     {% for f in extract_files %}
     <tr>
-      <td><a href="{{ url_for('extract_file', filename=f.name) }}">{{ f.name }}</a></td>
-      <td class="muted">{{ f.modified }}</td>
-      <td class="muted">{{ f.kb }} KB</td>
-      <td>
+      <td class="nowrap"><a href="{{ url_for('extract_file', filename=f.name) }}">{% if f.date_from %}{{ f.date_from|day }}{% if f.date_to != f.date_from %} – {{ f.date_to|day }}{% endif %}{% else %}{{ f.name }}{% endif %}</a>{% if f.tag %}<div class="muted small">{{ f.tag }}</div>{% endif %}</td>
+      <td>{% if f.run > 1 %}<span class="badge accent" title="only what earlier runs of these dates didn't have">#{{ f.run }} new only</span>{% else %}<span class="muted">#1</span>{% endif %}</td>
+      <td>{{ f.documents if f.documents is not none else '—' }}</td>
+      <td class="muted nowrap">{{ f.modified }}</td>
+      <td class="nowrap">
         <a href="{{ url_for('extract_file', filename=f.name, download=1) }}">.md</a>
         {% if f.json %} · <a href="{{ url_for('extract_file', filename=f.json, download=1) }}">.json</a>{% endif %}
       </td>
     </tr>
     {% endfor %}
   </table>
+  {% else %}
+  <p class="empty">No extraction has been run yet.</p>
   {% endif %}
-</div>
+</section>
 
 </div>
-
-<div class="col">
-
-<div class="card">
-  <h2 style="margin-top:0">Crawl status</h2>
-  <div class="stat-row">
-    {% for status, count in site_status_counts %}
-    <div class="stat">
-      <div class="n">{{ count }}</div>
-      <div class="l">{{ status }}</div>
-    </div>
-    {% endfor %}
-  </div>
-</div>
-
-<div class="card">
-  <h2 style="margin-top:0">Packets</h2>
-  <div class="stat-row">
-    <div class="stat"><div class="n">{{ total_packets }}</div><div class="l">total (upcoming/unknown only)</div></div>
-    <div class="stat"><div class="n">{{ upcoming_packets }}</div><div class="l">upcoming</div></div>
-    <div class="stat"><div class="n">{{ unknown_date_packets }}</div><div class="l">unknown date</div></div>
-    <div class="stat"><div class="n">{{ reviewed_packets }}</div><div class="l">reviewed</div></div>
-    <div class="stat"><div class="n">{{ priority_packets }}</div><div class="l">priority (applicant found)</div></div>
-  </div>
-  <p style="margin-top:12px"><a href="{{ url_for('packets') }}" class="btn secondary">Browse packets →</a></p>
-</div>
-
-</div>
-
-<div class="card span-all">
-  <div class="tabs">
-    <button type="button" class="tab-btn active" data-tab="states">Municipalities by state</button>
-    <button type="button" class="tab-btn" data-tab="blocked">Blocked/unavailable state sources</button>
-  </div>
-
-  <div class="tab-panel" data-panel="states">
-    <table>
-      <tr><th>State</th><th>Total</th><th>OK</th><th>No packets</th><th>No agenda</th><th>Blocked</th><th>Error</th><th>Excluded</th><th>Unchecked</th></tr>
-      {% for row in state_table %}
-      <tr>
-        <td><a href="{{ url_for('municipalities', state=row.state) }}">{{ row.state }}</a></td>
-        <td>{{ row.total }}</td>
-        <td>{{ row.ok }}</td>
-        <td>{{ row.no_packets_found }}</td>
-        <td>{{ row.no_agenda_found }}</td>
-        <td>{{ row.blocked }}</td>
-        <td>{{ row.error }}</td>
-        <td>{{ row.excluded }}</td>
-        <td>{{ row.unchecked }}</td>
-      </tr>
-      {% endfor %}
-    </table>
-  </div>
-
-  <div class="tab-panel" data-panel="blocked" hidden>
-    <p class="muted" style="font-size:13px; margin-top:0">Sources checked while researching state directories that were bot-blocked, dead, or otherwise not scrapable at the time — see the README for the full narrative. "Retry" re-fetches the URL right now and records the result; it doesn't build a scraper by itself, just tells you whether it's worth trying again.</p>
-    <table>
-      <tr><th>State</th><th>URL</th><th>Reason</th><th>Category</th><th>Last retried</th><th>Last result</th><th></th></tr>
-      {% for s in blocked_sources %}
-      <tr>
-        <td>{{ s.state }}</td>
-        <td><a href="{{ s.url }}" target="_blank" rel="noopener">{{ s.url|truncate(45) }}</a></td>
-        <td class="muted">{{ s.reason }}</td>
-        <td class="muted">{{ s.category }}</td>
-        <td class="muted">{{ s.last_checked_at or 'never' }}</td>
-        <td class="muted">{{ s.last_status }}</td>
-        <td>
-          <form method="post" action="{{ url_for('retry_blocked_source', source_id=s.id) }}" class="inline">
-            <button type="submit" class="secondary">Retry</button>
-          </form>
-        </td>
-      </tr>
-      {% endfor %}
-    </table>
-  </div>
-</div>
-
-</div>
-
-<script>
-document.querySelectorAll('.tab-btn').forEach(function (btn) {
-  btn.addEventListener('click', function () {
-    document.querySelectorAll('.tab-btn').forEach(function (b) { b.classList.remove('active'); });
-    btn.classList.add('active');
-    var target = btn.dataset.tab;
-    document.querySelectorAll('.tab-panel').forEach(function (p) {
-      p.hidden = p.dataset.panel !== target;
-    });
-  });
-});
-</script>
 
 {% endblock %}
